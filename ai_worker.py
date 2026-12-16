@@ -337,10 +337,11 @@ def _openai_style(url: str, model: str, key: str, system: str, user: str) -> str
 
 
 def _anthropic(model: str, key: str, system: str, user: str) -> str:
+    # 최신 Claude 모델(claude-haiku-5-5 등)은 temperature를 거부한다(HTTP 400
+    # "temperature is deprecated for this model").
     payload = {
         "model": model,
         "max_tokens": 512,
-        "temperature": 0.85,
         "system": system,
         "messages": [{"role": "user", "content": user}],
     }
