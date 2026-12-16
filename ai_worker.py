@@ -89,10 +89,26 @@ MAX_REPLY_CHARS = 600
 
 # 이미지(사진) Vision 전달 설정. 라쏘 님이 올린 7.2MB 원본 사진도
 # Anthropic(5MB base64)·OpenAI·Gemini 제한 안에 들어오도록 정규화한다.
-VISION_MAX_SIDE = 1600              # 긴 변 최대 픽셀
+# 문서·영수증·화면 캡처의 작은 글자가 뭉개지지 않도록 긴 변 2048px까지 살린다.
+VISION_MAX_SIDE = 2048              # 긴 변 최대 픽셀(문서 글자 가독성 우선)
 VISION_MAX_IMAGE_BYTES = 2 * 1024 * 1024  # JPEG 바이트 상한(약 2MB, base64 약 2.7MB)
 VISION_MAX_IMAGES = 4               # 한 번의 발언에 첨부할 최대 사진 수
-VISION_JPEG_QUALITIES = (85, 78, 70, 62, 54, 46)
+VISION_JPEG_QUALITIES = (88, 82, 76, 70, 62, 54, 46)
+# 2MB 상한에 걸릴 때 한 단계씩 줄이는 긴 변(글자 판독이 가능한 선에서 멈춘다)
+VISION_FALLBACK_SIDES = (1600, 1200, 900)
+
+# 사진 유형에 따라 답하는 방식을 가르는 지침(첨부 사진 프롬프트에 붙는다).
+VISION_TYPE_GUIDE = (
+    "사진 유형을 먼저 판단해서 답을 구성해라.\n"
+    "1) 문서·서류·표·영수증·화면 캡처·메모처럼 사진 안의 글자와 내용이 중심이면 "
+    "책상·배경·촬영 장소 같은 주변 묘사는 하지 마라. 대신 사진 속 텍스트·수치·조항을 "
+    "직접 읽어서 그 내용 자체로 토론해라. 읽어 낸 문구와 숫자는 그대로 인용해 "
+    "근거를 보여라.\n"
+    "2) 풍경·장소·음식·제품·인물처럼 사진의 시각 대상 자체가 주제일 때만 "
+    "배경·위치·분위기·외관을 분석해라.\n"
+    "글자가 흐리거나 잘려서 확실히 읽히지 않으면 읽은 척하지 말고 "
+    "어디가 흐린지 밝혀라."
+)
 
 _status_lock = threading.Lock()
 _status = {
@@ -497,7 +513,8 @@ def _to_rgb(im):
 def prepare_vision_image(data: bytes) -> Optional[dict]:
     """이미지 바이트를 Vision 전달용 JPEG로 정규화한다.
 
-    긴 변 1600px 이하, JPEG 2MB 이하(Anthropic 5MB base64 제한 안전권).
+    긴 변 2048px 이하, JPEG 2MB 이하(Anthropic 5MB base64 제한 안전권).
+    문서·영수증의 작은 글자가 뭉개지지 않게 2048px를 기본으로 살린다.
     EXIF 회전을 반영하고, 움직이는 이미지는 첫 프레임을 쓴다.
     변환할 수 없으면 None(그 이미지만 건너뛴다).
     """
@@ -522,8 +539,8 @@ def prepare_vision_image(data: bytes) -> Optional[dict]:
                 if len(raw) <= VISION_MAX_IMAGE_BYTES:
                     break
             if len(raw) > VISION_MAX_IMAGE_BYTES:
-                # 사진이 아주 복잡해도 안전 상한 안에 들어오게 한 번 더 줄인다.
-                for side in (1200, 900):
+                # 사진이 아주 복잡해도 안전 상한 안에 들어오게 한 단계씩 줄인다.
+                for side in VISION_FALLBACK_SIDES:
                     im.thumbnail((side, side), resample)
                     buf = io.BytesIO()
                     im.save(buf, format="JPEG", quality=70, optimize=True)
@@ -723,7 +740,8 @@ class AiWorker:
         if images:
             user += (f"\n\n[첨부 사진] 대표님이 올린 사진 {len(images)}장을 함께 전달한다. "
                      "사진 속 내용을 직접 보고 답에 반영해라. 사진에서 확인되지 않은 "
-                     "내용은 지어내지 마라.")
+                     "내용은 지어내지 마라.\n"
+                     f"{VISION_TYPE_GUIDE}")
         try:
             raw = call_model(agent, system, user, images)
         except Exception as exc:
