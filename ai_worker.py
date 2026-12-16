@@ -18,6 +18,7 @@
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -198,7 +199,12 @@ SYSTEM_PROMPT = (
     "- 지어낸 사실, 확인하지 않은 가격·일정을 사실처럼 말하지 않는다. 모르면 모른다고 한다.\n"
     + ANSWER_GUIDELINES +
     "출력:\n"
-    "- 보탤 말이 없거나 이미 정리된 내용이면 다른 말 없이 정확히 PASS 만 출력한다."
+    "- 기본은 반드시 발언하는 것이다. PASS는 앞선 발언과 내용이 완전히 겹칠 때만 쓴다.\n"
+    "- 아직 안 나온 논리적 허점·전제 점검·장단점·리스크·확인 필요 사항 중 1가지라도 보탤 수 "
+    "있으면 PASS하지 말고 핵심 1~3문장으로 반드시 답한다.\n"
+    "- 모르는 사실이라도 '모르겠다'·'추가 확인이 필요하다'고 밝히고 확인이 필요한 항목을 "
+    "제시하면 되며, 그 이유만으로 턴 전체를 PASS하지 않는다.\n"
+    "- 앞선 발언과 완전히 겹쳐 보탤 것이 정말 없을 때만 다른 말 없이 정확히 PASS 만 출력한다."
 )
 
 USER_TEMPLATE = (
@@ -207,7 +213,9 @@ USER_TEMPLATE = (
     "[최근 대화]\n{dialog}\n\n"
     "[지금 네 차례] 위 대화를 읽고 '{name}'로서 발언해라.{mention_line}\n"
     "[지침] 아부 없이 팩트체크·근거·비교·수치로 답하고, 모르는 것은 모른다고 말하며, "
-    "외국어는 한글로 옮긴다."
+    "외국어는 한글로 옮긴다. PASS는 앞선 발언과 내용이 완전히 겹칠 때만 쓰고, 아직 안 나온 "
+    "논리적 허점·전제 점검·장단점·리스크·확인 필요 사항 중 1가지라도 보탤 수 있으면 "
+    "PASS하지 말고 핵심 1~3문장으로 반드시 답한다(모른다는 이유만으로 PASS하지 않는다)."
 )
 
 # 소집·출석 확인 전용 프롬프트. 토론을 이어가지 않고 출석만 한 줄로 답한다.
@@ -291,6 +299,40 @@ def _http_error_detail(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+_GEMINI_VERSION = re.compile(r"gemini-(\d+(?:\.\d+)?)")
+GEMINI_MAX_OUTPUT_TOKENS = 512
+
+
+def _gemini_uses_thinking_level(model: str) -> bool:
+    """Gemini 3 이상은 thinkingLevel을 쓰고 temperature·thinkingBudget을 거부한다."""
+    match = _GEMINI_VERSION.search((model or "").lower())
+    if match:
+        try:
+            return float(match.group(1)) >= 3
+        except ValueError:
+            return False
+    # 버전이 없는 별칭(gemini-flash-latest, gemini-flash-lite-latest)은 최신 세대로 본다.
+    return True
+
+
+def _gemini_generation_config(model: str) -> dict:
+    if _gemini_uses_thinking_level(model):
+        # Gemini 3.x는 temperature와 thinkingConfig.thinkingBudget을 deprecated로
+        # 거부한다. 응답 본문에 필드 이름 없이 HTTP 400 INVALID_ARGUMENT만 돌아오며
+        # 짧은 출석 프롬프트는 통과하고 긴 안건 프롬프트에서 간헐적으로 터진다.
+        # 공식 대체인 thinkingLevel을 쓴다(temperature는 보내지 않는다).
+        return {
+            "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
+            "thinkingConfig": {"thinkingLevel": "LOW"},
+        }
+    # Gemini 2.5 이하: 기존처럼 thinkingBudget 0으로 생각을 끄고 temperature를 준다.
+    return {
+        "temperature": 0.85,
+        "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
+        "thinkingConfig": {"thinkingBudget": 0},
+    }
+
+
 def _gemini(model: str, key: str, system: str, user: str) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     base = {
@@ -299,15 +341,15 @@ def _gemini(model: str, key: str, system: str, user: str) -> str:
     }
     with httpx.Client(timeout=60.0) as client:
         payload = dict(base)
-        payload["generationConfig"] = {
-            "temperature": 0.85, "maxOutputTokens": 512,
-            "thinkingConfig": {"thinkingBudget": 0},
-        }
+        payload["generationConfig"] = _gemini_generation_config(model)
         resp = client.post(url, params={"key": key}, json=payload)
-        if resp.status_code == 400 and "thinking" in (resp.text or "").lower():
-            # thinking 설정을 모르는 모델이면 설정 없이 한 번 더
+        if resp.status_code == 400 and payload["generationConfig"] != {
+                "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS}:
+            # 모델이 temperature·thinking 설정을 거부하면(응답 본문에 'thinking'이라는
+            # 말이 없어도 400 INVALID_ARGUMENT다) 설정을 최소화해 한 번 더 시도한다.
             payload = dict(base)
-            payload["generationConfig"] = {"temperature": 0.85, "maxOutputTokens": 512}
+            payload["generationConfig"] = {
+                "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS}
             resp = client.post(url, params={"key": key}, json=payload)
     resp.raise_for_status()
     data = resp.json()
