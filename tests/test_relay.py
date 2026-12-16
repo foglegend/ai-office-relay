@@ -1470,6 +1470,169 @@ def test_worker_gemini_legacy_model_keeps_thinking_budget():
     assert gc["thinkingConfig"] == {"thinkingBudget": 0}
 
 
+# --- 제미나이 503 과부하 재시도·폴백 안전장치 ---------------------------
+
+_GEMINI_OK_BODY = {"candidates": [{"content": {"parts": [{"text": "답변"}]}}]}
+_GEMINI_503_BODY = {"error": {
+    "code": 503, "status": "UNAVAILABLE",
+    "message": "This model is currently experiencing high demand."}}
+_GEMINI_429_BODY = {"error": {
+    "code": 429, "status": "RESOURCE_EXHAUSTED",
+    "message": "Too Many Requests"}}
+
+
+def _fake_gemini_calls(monkeypatch, responses):
+    """Gemini 가짜 클라이언트. responses의 (상태코드, 본문) 또는 (예외, None)를
+    호출 순서대로 돌려주고, 호출된 모델 이름 목록을 반환한다."""
+    import json
+
+    import httpx
+
+    import ai_worker
+
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body, ensure_ascii=False)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                request = httpx.Request(
+                    "POST", "https://generativelanguage.googleapis.com")
+                raise httpx.HTTPStatusError(
+                    f"HTTP {self.status_code}", request=request,
+                    response=httpx.Response(self.status_code, request=request,
+                                            text=self.text))
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, params=None, json=None):
+            calls.append(url.split("/models/")[1].split(":")[0])
+            status, body = responses.pop(0)
+            if isinstance(status, Exception):
+                raise status
+            return FakeResponse(status, body)
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    return calls
+
+
+def _gemini_env(monkeypatch):
+    import ai_worker
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+    sleeps = []
+    monkeypatch.setattr(ai_worker.time, "sleep", sleeps.append)
+    return sleeps
+
+
+def test_worker_gemini_503_retries_same_model_before_fallback(monkeypatch):
+    """503 과부하는 곧바로 대체 모델로 넘기지 않고 짧게 기다렸다 같은 모델을
+    한 번 더 부른다. 재시도에서 성공하면 대체 모델은 부르지 않는다."""
+    import ai_worker
+
+    sleeps = _gemini_env(monkeypatch)
+    calls = _fake_gemini_calls(monkeypatch, [
+        (503, _GEMINI_503_BODY), (200, _GEMINI_OK_BODY)])
+
+    text = ai_worker.call_model("gemini", "시스템", "사용자")
+
+    assert text == "답변"
+    assert calls == ["gemini-3.5-flash", "gemini-3.5-flash"]
+    assert sleeps == [ai_worker.GEMINI_RETRY_DELAY_SECONDS]
+    assert 1.0 <= ai_worker.GEMINI_RETRY_DELAY_SECONDS <= 2.0
+
+
+def test_worker_gemini_falls_back_to_lite_after_503_retries(monkeypatch):
+    """503이 재시도에서도 계속되면 보조 모델(gemini-flash-lite-latest)로 폴백한다."""
+    import ai_worker
+
+    sleeps = _gemini_env(monkeypatch)
+    calls = _fake_gemini_calls(monkeypatch, [
+        (503, _GEMINI_503_BODY), (503, _GEMINI_503_BODY),
+        (200, _GEMINI_OK_BODY)])
+
+    text = ai_worker.call_model("gemini", "시스템", "사용자")
+
+    assert text == "답변"
+    assert calls == ["gemini-3.5-flash", "gemini-3.5-flash",
+                     "gemini-flash-lite-latest"]
+    assert sleeps == [ai_worker.GEMINI_RETRY_DELAY_SECONDS]
+
+
+def test_worker_gemini_retries_fallback_after_429_then_503(monkeypatch):
+    """16:52 KST 실패 재현: 기본 모델 429 → 보조 모델 503이어도 보조 모델을
+    짧게 기다렸다 다시 불러 답을 받는다."""
+    import ai_worker
+
+    sleeps = _gemini_env(monkeypatch)
+    calls = _fake_gemini_calls(monkeypatch, [
+        (429, _GEMINI_429_BODY), (429, _GEMINI_429_BODY),
+        (503, _GEMINI_503_BODY), (200, _GEMINI_OK_BODY)])
+
+    text = ai_worker.call_model("gemini", "시스템", "사용자")
+
+    assert text == "답변"
+    assert calls == ["gemini-3.5-flash", "gemini-3.5-flash",
+                     "gemini-flash-lite-latest", "gemini-flash-lite-latest"]
+    assert sleeps == [ai_worker.GEMINI_RETRY_DELAY_SECONDS,
+                      ai_worker.GEMINI_RETRY_DELAY_SECONDS]
+
+
+def test_worker_gemini_timeout_is_retried(monkeypatch):
+    """타임아웃도 일시 오류로 보고 짧게 기다렸다 같은 모델을 한 번 더 부른다."""
+    import httpx
+
+    import ai_worker
+
+    sleeps = _gemini_env(monkeypatch)
+    calls = _fake_gemini_calls(monkeypatch, [
+        (httpx.ReadTimeout("timed out"), None), (200, _GEMINI_OK_BODY)])
+
+    text = ai_worker.call_model("gemini", "시스템", "사용자")
+
+    assert text == "답변"
+    assert calls == ["gemini-3.5-flash", "gemini-3.5-flash"]
+    assert sleeps == [ai_worker.GEMINI_RETRY_DELAY_SECONDS]
+
+
+def test_worker_gemini_gives_up_after_bounded_retry_and_fallback(monkeypatch):
+    """재시도와 폴백이 모두 실패하면 무한 반복하지 않고 오류를 올린다."""
+    import httpx
+
+    import ai_worker
+
+    sleeps = _gemini_env(monkeypatch)
+    calls = _fake_gemini_calls(monkeypatch, [
+        (503, _GEMINI_503_BODY), (503, _GEMINI_503_BODY),
+        (503, _GEMINI_503_BODY), (503, _GEMINI_503_BODY)])
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        ai_worker.call_model("gemini", "시스템", "사용자")
+
+    assert exc_info.value.response.status_code == 503
+    assert calls == ["gemini-3.5-flash", "gemini-3.5-flash",
+                     "gemini-flash-lite-latest", "gemini-flash-lite-latest"]
+    assert sleeps == [ai_worker.GEMINI_RETRY_DELAY_SECONDS,
+                      ai_worker.GEMINI_RETRY_DELAY_SECONDS]
+
+
 def test_worker_pass_rule_is_narrowed():
     """PASS는 앞선 발언과 완전히 겹칠 때만 — '모른다'는 이유만으로 턴을 넘기지 않는다."""
     import ai_worker
