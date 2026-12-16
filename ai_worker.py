@@ -15,6 +15,8 @@
   XAI_MODEL).
 """
 
+import base64
+import io
 import json
 import os
 import random
@@ -23,9 +25,16 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from typing import Optional
 
 import httpx
 from fastapi import HTTPException
+
+try:  # Pillow가 없으면 이미지 전달만 조용히 건너뛴다(requirements.txt로 설치).
+    from PIL import Image, ImageOps
+except Exception:  # pragma: no cover - 배포 환경에는 Pillow가 설치된다
+    Image = None
+    ImageOps = None
 
 AGENTS = ("gemini", "gpt", "claude", "rok")
 
@@ -77,6 +86,13 @@ MAX_ATTEMPTS = 3            # 같은 항목에 대한 모델 호출 실패 허�
 STALE_SECONDS = 20 * 60     # 이보다 오래된 pending은 패스로 정리
 ERROR_COOLDOWN = 30.0       # 모델 오류 뒤 그 비서의 다음 시도까지 쉬는 시간
 MAX_REPLY_CHARS = 600
+
+# 이미지(사진) Vision 전달 설정. 라쏘 님이 올린 7.2MB 원본 사진도
+# Anthropic(5MB base64)·OpenAI·Gemini 제한 안에 들어오도록 정규화한다.
+VISION_MAX_SIDE = 1600              # 긴 변 최대 픽셀
+VISION_MAX_IMAGE_BYTES = 2 * 1024 * 1024  # JPEG 바이트 상한(약 2MB, base64 약 2.7MB)
+VISION_MAX_IMAGES = 4               # 한 번의 발언에 첨부할 최대 사진 수
+VISION_JPEG_QUALITIES = (85, 78, 70, 62, 54, 46)
 
 _status_lock = threading.Lock()
 _status = {
@@ -333,11 +349,17 @@ def _gemini_generation_config(model: str) -> dict:
     }
 
 
-def _gemini(model: str, key: str, system: str, user: str) -> str:
+def _gemini(model: str, key: str, system: str, user: str,
+            images: Optional[list[dict]] = None) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    parts: list[dict] = []
+    for image in images or []:
+        parts.append({"inline_data": {"mime_type": image["media_type"],
+                                      "data": image["data"]}})
+    parts.append({"text": user})
     base = {
         "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "contents": [{"role": "user", "parts": parts}],
     }
     with httpx.Client(timeout=60.0) as client:
         payload = dict(base)
@@ -360,11 +382,23 @@ def _gemini(model: str, key: str, system: str, user: str) -> str:
     return "".join(p.get("text", "") for p in parts)
 
 
-def _openai_style(url: str, model: str, key: str, system: str, user: str) -> str:
+def _openai_style(url: str, model: str, key: str, system: str, user: str,
+                  images: Optional[list[dict]] = None) -> str:
+    if images:
+        content = [{"type": "text", "text": user}]
+        for image in images:
+            content.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{image['media_type']};base64,{image['data']}",
+                },
+            })
+    else:
+        content = user
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
+                     {"role": "user", "content": content}],
         "temperature": 0.85,
         "max_tokens": 512,
     }
@@ -378,14 +412,24 @@ def _openai_style(url: str, model: str, key: str, system: str, user: str) -> str
     return ((choices[0].get("message") or {}).get("content") or "")
 
 
-def _anthropic(model: str, key: str, system: str, user: str) -> str:
+def _anthropic(model: str, key: str, system: str, user: str,
+               images: Optional[list[dict]] = None) -> str:
     # 최신 Claude 모델(claude-haiku-5-5 등)은 temperature를 거부한다(HTTP 400
     # "temperature is deprecated for this model").
+    if images:
+        content: list[dict] = [{
+            "type": "image",
+            "source": {"type": "base64", "media_type": image["media_type"],
+                       "data": image["data"]},
+        } for image in images]
+        content.append({"type": "text", "text": user})
+    else:
+        content = user
     payload = {
         "model": model,
         "max_tokens": 512,
         "system": system,
-        "messages": [{"role": "user", "content": user}],
+        "messages": [{"role": "user", "content": content}],
     }
     headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
     with httpx.Client(timeout=60.0) as client:
@@ -397,17 +441,18 @@ def _anthropic(model: str, key: str, system: str, user: str) -> str:
     return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
 
 
-def _dispatch(agent: str, model: str, key: str, system: str, user: str) -> str:
+def _dispatch(agent: str, model: str, key: str, system: str, user: str,
+              images: Optional[list[dict]] = None) -> str:
     if agent == "gemini":
-        return _gemini(model, key, system, user)
+        return _gemini(model, key, system, user, images)
     if agent == "gpt":
         return _openai_style("https://api.openai.com/v1/chat/completions",
-                             model, key, system, user)
+                             model, key, system, user, images)
     if agent == "rok":
         return _openai_style("https://api.x.ai/v1/chat/completions",
-                             model, key, system, user)
+                             model, key, system, user, images)
     if agent == "claude":
-        return _anthropic(model, key, system, user)
+        return _anthropic(model, key, system, user, images)
     raise RuntimeError(f"알 수 없는 비서: {agent}")
 
 
@@ -415,7 +460,8 @@ def fallback_for(agent: str) -> str:
     return _env(FALLBACK_MODEL_ENV[agent], DEFAULT_FALLBACK[agent]) or ""
 
 
-def call_model(agent: str, system: str, user: str) -> str:
+def call_model(agent: str, system: str, user: str,
+               images: Optional[list[dict]] = None) -> str:
     """비서 한 명의 API를 호출해 답변 텍스트를 돌려준다. 실패는 예외로 올린다.
 
     과부하·모델 폐기 응답이면 대체 모델로 한 번 더 시도한다.
@@ -425,15 +471,144 @@ def call_model(agent: str, system: str, user: str) -> str:
         raise RuntimeError(f"{KEY_ENV[agent]} 없음")
     model = model_for(agent)
     try:
-        return _dispatch(agent, model, key, system, user)
+        return _dispatch(agent, model, key, system, user, images)
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         alt = fallback_for(agent)
         if alt and alt != model and status in RETRYABLE_STATUS:
             print(f"[ai-worker] {agent} {model} → HTTP {status}, "
                   f"대체 모델 {alt}로 재시도")
-            return _dispatch(agent, alt, key, system, user)
+            return _dispatch(agent, alt, key, system, user, images)
         raise
+
+
+# ---------------------------------------------------------------- 이미지(Vision)
+
+def _to_rgb(im):
+    """투명 PNG 등도 흰 바탕 RGB로. JPEG 저장을 위해 알파를 흰색에 합성한다."""
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return im.convert("RGB")
+
+
+def prepare_vision_image(data: bytes) -> Optional[dict]:
+    """이미지 바이트를 Vision 전달용 JPEG로 정규화한다.
+
+    긴 변 1600px 이하, JPEG 2MB 이하(Anthropic 5MB base64 제한 안전권).
+    EXIF 회전을 반영하고, 움직이는 이미지는 첫 프레임을 쓴다.
+    변환할 수 없으면 None(그 이미지만 건너뛴다).
+    """
+    if Image is None or not data:
+        return None
+    try:
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        with Image.open(io.BytesIO(data)) as src:
+            try:
+                src.seek(0)
+            except Exception:
+                pass
+            im = ImageOps.exif_transpose(src) if ImageOps is not None else src
+            im = _to_rgb(im)
+            if max(im.size) > VISION_MAX_SIDE:
+                im.thumbnail((VISION_MAX_SIDE, VISION_MAX_SIDE), resample)
+            raw = b""
+            for quality in VISION_JPEG_QUALITIES:
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=quality, optimize=True)
+                raw = buf.getvalue()
+                if len(raw) <= VISION_MAX_IMAGE_BYTES:
+                    break
+            if len(raw) > VISION_MAX_IMAGE_BYTES:
+                # 사진이 아주 복잡해도 안전 상한 안에 들어오게 한 번 더 줄인다.
+                for side in (1200, 900):
+                    im.thumbnail((side, side), resample)
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=70, optimize=True)
+                    raw = buf.getvalue()
+                    if len(raw) <= VISION_MAX_IMAGE_BYTES:
+                        break
+            if len(raw) > VISION_MAX_IMAGE_BYTES:
+                print("[ai-worker] 이미지가 상한 안으로 줄지 않아 건너뜀: "
+                      f"{len(raw)} bytes")
+                return None
+            return {
+                "media_type": "image/jpeg",
+                "data": base64.b64encode(raw).decode("ascii"),
+                "size": len(raw),
+                "width": im.size[0],
+                "height": im.size[1],
+            }
+    except Exception as exc:
+        print(f"[ai-worker] 이미지 변환 실패: {exc!r}")
+        return None
+
+
+def _meeting_image_metas(relay, item: dict, meeting: dict) -> list[dict]:
+    """이번 회의(같은 meeting_id)에서 대표님이 올린 이미지 첨부 메타(오래된 순)."""
+    meeting_id = meeting.get("meeting_id") or item.get("meeting_id")
+    try:
+        items = list(relay.store.state.get("items") or [])
+    except Exception:
+        items = []
+    if meeting_id:
+        related = [i for i in items if i.get("meeting_id") == meeting_id]
+    else:
+        related = []
+        try:
+            # 회의 id가 없으면 최근 대화 맥락의 대표님 메시지에서 찾는다.
+            related = [{"attachments": m.get("attachments") or []}
+                       for m in (relay.recent_context() or [])
+                       if m.get("source") == "web"]
+        except Exception:
+            related = []
+    metas: list[dict] = []
+    seen: set = set()
+    for it in reversed(related):
+        for att in reversed(it.get("attachments") or []):
+            if not isinstance(att, dict) or att.get("kind") != "image":
+                continue
+            att_id = att.get("id")
+            if not att_id or att_id in seen:
+                continue
+            seen.add(att_id)
+            metas.append(att)
+            if len(metas) >= VISION_MAX_IMAGES:
+                break
+        if len(metas) >= VISION_MAX_IMAGES:
+            break
+    metas.reverse()
+    return metas
+
+
+def collect_vision_images(relay, item: dict, meeting: Optional[dict] = None) -> list[dict]:
+    """이번 발언과 함께 모델에 보낼 이미지 목록(JPEG base64).
+
+    rollcall=True(소집·출석 확인)에는 이미지를 붙이지 않는다.
+    """
+    meeting = meeting or {}
+    if item.get("rollcall"):
+        return []
+    store = getattr(relay, "attachments_store", None)
+    if store is None or Image is None:
+        return []
+    images: list[dict] = []
+    for att in _meeting_image_metas(relay, item, meeting):
+        try:
+            found = store.get(att["id"])
+        except Exception as exc:
+            print(f"[ai-worker] 첨부 읽기 실패 {att.get('id')}: {exc!r}")
+            continue
+        if not found:
+            continue
+        meta, data = found
+        image = prepare_vision_image(data)
+        if image:
+            image["filename"] = att.get("filename") or meta.get("filename") or ""
+            images.append(image)
+    return images
 
 
 # ---------------------------------------------------------------- 워커
@@ -544,8 +719,13 @@ class AiWorker:
         if not api_key(agent):
             return
         system, user = build_prompt(self.relay, item, meeting)
+        images = collect_vision_images(self.relay, item, meeting)
+        if images:
+            user += (f"\n\n[첨부 사진] 대표님이 올린 사진 {len(images)}장을 함께 전달한다. "
+                     "사진 속 내용을 직접 보고 답에 반영해라. 사진에서 확인되지 않은 "
+                     "내용은 지어내지 마라.")
         try:
-            raw = call_model(agent, system, user)
+            raw = call_model(agent, system, user, images)
         except Exception as exc:
             detail = _http_error_detail(exc)
             print(f"[ai-worker] {agent} 모델 호출 실패: {detail[:400]}")
