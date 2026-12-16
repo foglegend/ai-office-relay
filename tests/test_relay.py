@@ -1237,7 +1237,7 @@ def test_worker_answers_rollcall_once_then_discusses(session_headers, monkeypatc
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     calls = []
 
-    def fake_call_model(agent, system, user):
+    def fake_call_model(agent, system, user, images=None):
         attendance = "출석만" in user
         calls.append((agent, "attendance" if attendance else "discussion"))
         if attendance:
@@ -1502,3 +1502,230 @@ def test_worker_pass_rule_is_narrowed():
         FakeRelay(), {"source": "claude", "topic": "집합", "rollcall": True},
         meeting)
     assert "PASS" not in rs and "PASS" not in ru
+
+
+# ---------------------------------------------------------------- 이미지(Vision)
+
+def test_worker_prepare_vision_image_resizes_large_photo():
+    """7MB급 큰 사진도 긴 변 1600px 이하·2MB 이하 JPEG(base64)로 줄인다."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    import ai_worker
+
+    # 원본: 4000x3000 노이즈 JPEG — 2MB를 훌쩍 넘는다
+    big = Image.effect_noise((4000, 3000), 64).convert("RGB")
+    buf = io.BytesIO()
+    big.save(buf, format="JPEG", quality=95)
+    raw = buf.getvalue()
+    assert len(raw) > ai_worker.VISION_MAX_IMAGE_BYTES
+
+    out = ai_worker.prepare_vision_image(raw)
+    assert out is not None
+    assert out["media_type"] == "image/jpeg"
+    assert out["size"] <= ai_worker.VISION_MAX_IMAGE_BYTES
+    assert max(out["width"], out["height"]) <= ai_worker.VISION_MAX_SIDE
+    decoded = Image.open(io.BytesIO(base64.b64decode(out["data"])))
+    assert decoded.format == "JPEG"
+    assert max(decoded.size) <= 1600
+    # 작은 사진과 투명 PNG도 JPEG로 정규화된다
+    small = io.BytesIO()
+    Image.new("RGBA", (320, 200), (255, 0, 0, 0)).save(small, format="PNG")
+    out2 = ai_worker.prepare_vision_image(small.getvalue())
+    assert out2 is not None and out2["media_type"] == "image/jpeg"
+    assert (out2["width"], out2["height"]) == (320, 200)
+    # 깨진 데이터는 조용히 건너뛴다
+    assert ai_worker.prepare_vision_image(b"not-an-image") is None
+
+
+def test_worker_gemini_includes_inline_image(monkeypatch):
+    """Gemini 페이로드에 inline_data(이미지) 파트가 텍스트와 함께 들어간다."""
+    import ai_worker
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"candidates": [
+                {"content": {"parts": [{"text": "사진 확인"}]}}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, params=None, json=None):
+            captured["json"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    images = [{"media_type": "image/jpeg", "data": "QUJD"}]
+    text = ai_worker._gemini("gemini-3.5-flash", "test-key", "시스템", "사용자", images)
+
+    assert text == "사진 확인"
+    parts = captured["json"]["contents"][0]["parts"]
+    assert {"inline_data": {"mime_type": "image/jpeg", "data": "QUJD"}} in parts
+    assert parts[-1] == {"text": "사용자"}
+
+
+def test_worker_openai_compat_includes_image_url(monkeypatch):
+    """OpenAI·xAI 페이로드의 user content가 텍스트 + image_url(data URI) 목록이 된다."""
+    import ai_worker
+
+    captured = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "사진 확인"}}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured.append((url, json))
+            return FakeResponse()
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    images = [{"media_type": "image/jpeg", "data": "QUJD"}]
+    ai_worker._openai_style("https://api.openai.com/v1/chat/completions",
+                            "gpt-4o-mini", "test-key", "시스템", "사용자", images)
+    ai_worker._dispatch("rok", "grok-3-mini", "test-key", "시스템", "사용자", images)
+
+    assert captured[0][0] == "https://api.openai.com/v1/chat/completions"
+    assert captured[1][0] == "https://api.x.ai/v1/chat/completions"
+    for _, payload in captured:
+        content = payload["messages"][1]["content"]
+        assert isinstance(content, list)
+        assert content[0] == {"type": "text", "text": "사용자"}
+        assert content[1] == {
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64,QUJD"},
+        }
+
+
+def test_worker_anthropic_includes_base64_image(monkeypatch):
+    """Anthropic 페이로드에 type=image(base64 source) 블록이 들어간다."""
+    import ai_worker
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"content": [{"type": "text", "text": "사진 확인"}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured["json"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    images = [{"media_type": "image/jpeg", "data": "QUJD"}]
+    text = ai_worker._anthropic("claude-haiku-5-5", "test-key", "시스템", "사용자", images)
+
+    assert text == "사진 확인"
+    payload = captured["json"]
+    assert "temperature" not in payload
+    content = payload["messages"][0]["content"]
+    assert content[0] == {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"},
+    }
+    assert content[1] == {"type": "text", "text": "사용자"}
+
+
+def test_worker_vision_sends_image_on_discussion_but_not_rollcall(
+        session_headers, monkeypatch):
+    """소집(rollcall)에는 이미지를 붙이지 않고, 일반 안건/토론에는 회의의 사진을 보낸다."""
+    import base64
+    import io as _io
+
+    from PIL import Image
+
+    import ai_worker
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append({"agent": agent, "user": user, "images": list(images or [])})
+        return "사진 확인했다."
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    buf = _io.BytesIO()
+    Image.new("RGB", (2400, 1800), (20, 120, 200)).save(buf, format="PNG")
+    meta = upload(session_headers, name="photo.png", data=buf.getvalue(),
+                  ctype="image/png").json()["attachment"]
+
+    # 1) 소집: 사진이 같은 회의에 있어도 이미지를 보내지 않는다
+    result = send(session_headers, message="집합", participants=["gemini"])
+    worker._tick()
+    assert len(calls) == 1
+    assert calls[0]["images"] == []
+    assert "첨부 사진" not in calls[0]["user"]
+
+    # 2) 같은 회의에 사진 말풍선 개입 → 일반 토론 항목에는 사진 1장이 붙는다
+    resp = client.post("/api/chat/send", headers=session_headers, json={
+        "message": "사진 내용 좀 봐줘",
+        "meeting_id": result["meeting_id"],
+        "attachments": [meta["id"]],
+    })
+    assert resp.status_code == 200, resp.text
+    worker._tick()
+    assert len(calls) == 2
+    sent = calls[1]["images"]
+    assert len(sent) == 1
+    assert sent[0]["media_type"] == "image/jpeg"
+    assert sent[0]["size"] <= ai_worker.VISION_MAX_IMAGE_BYTES
+    decoded = Image.open(_io.BytesIO(base64.b64decode(sent[0]["data"])))
+    assert max(decoded.size) <= 1600
+    assert "첨부 사진" in calls[1]["user"]
+
+    # 3) 다시 소집이 들어오면 같은 회의의 사진이 있어도 붙이지 않는다
+    resp = client.post("/api/chat/send", headers=session_headers, json={
+        "message": "집합", "meeting_id": result["meeting_id"],
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["rollcall"] is True
+    worker._tick()
+    assert len(calls) == 3
+    assert calls[2]["images"] == []
