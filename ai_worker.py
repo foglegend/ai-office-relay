@@ -141,7 +141,7 @@ def status_snapshot() -> dict:
 
 # ---------------------------------------------------------------- 프롬프트
 
-def _clean(text: str, agent: str, display_name: str) -> str:
+def _clean(text: str, agent: str, display_name: str, max_chars: int = MAX_REPLY_CHARS) -> str:
     text = (text or "").strip()
     # "제미나이:" 같은 이름 머리말 제거
     for prefix in (f"{display_name}:", f"[{display_name}]", "답변:", "AI:"):
@@ -149,8 +149,8 @@ def _clean(text: str, agent: str, display_name: str) -> str:
             text = text[len(prefix):].strip()
     text = text.strip().strip('"').strip("'").strip()
     text = " ".join(text.split())
-    if len(text) > MAX_REPLY_CHARS:
-        cut = text[:MAX_REPLY_CHARS]
+    if len(text) > max_chars:
+        cut = text[:max_chars]
         dot = cut.rfind(". ")
         if dot > 120:
             cut = cut[:dot + 1]
@@ -182,13 +182,36 @@ USER_TEMPLATE = (
     "[지금 네 차례] 위 대화를 읽고 '{name}'로서 짧게 발언해라.{mention_line}"
 )
 
+# 소집·출석 확인 전용 프롬프트. 토론을 이어가지 않고 출석만 한 줄로 답한다.
+ROLLCALL_SYSTEM_PROMPT = (
+    "너는 'AI 비서실' 단체 대화방의 비서 '{name}'이다. 지금 대표님이 비서들을 소집했다.\n"
+    "이번 답은 출석 확인 뿐이다:\n"
+    "- 한국어 반말, 정확히 한 문장, 30자 안팎.\n"
+    "- 인사·자기소개·담당 업무 설명·의견·질문·결론 후보는 쓰지 않는다.\n"
+    "- 다른 비서 이름을 부르거나 토론을 이어가지 않는다.\n"
+    "- 실제로 하지 않은 일을 했다고 말하지 않는다.\n"
+    "예: '출석했습니다, 안건 주시면 바로 시작할게요.'\n"
+    "출력: 출석 확인 한 문장만."
+)
+
+ROLLCALL_USER_TEMPLATE = (
+    "[소집 확인] 방 주제: {topic}\n"
+    "[최근 대화]\n{dialog}\n\n"
+    "'{name}'로서 한 문장으로 출석만 알려라."
+)
+
+ROLLCALL_MAX_REPLY_CHARS = 120
+
 
 def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
     agent = item["source"]
     name = relay.NAMES.get(agent, agent)
     topic = " ".join((item.get("topic") or item.get("message") or "").split())[:500]
     turns = meeting.get("meeting_turns") or item.get("meeting_turns") or 0
-    if meeting.get("mode") == "round":
+    rollcall = bool(item.get("rollcall"))
+    if rollcall:
+        mode_line = "[방식] 소집·출석 확인. 한 문장으로 출석만 알리고 끝낸다."
+    elif meeting.get("mode") == "round":
         mode_line = (f"[방식] 순서제 회의 {item.get('turn_index') or '?'}/{turns}턴. "
                      "네 차례에 한 번만 발언한다.")
     else:
@@ -212,6 +235,11 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
 
     mentioned = (agent in (item.get("mentioned") or [])
                  or agent in (meeting.get("mentioned") or []))
+    if rollcall:
+        system = ROLLCALL_SYSTEM_PROMPT.format(name=name)
+        user = ROLLCALL_USER_TEMPLATE.format(
+            topic=topic or "(주제 없음)", dialog=dialog, name=name)
+        return system, user
     if mentioned:
         mention_line = " 대표님이 너를 지목했다. 먼저 답해라."
     elif meeting.get("last_speaker") and meeting["last_speaker"] != agent:
@@ -463,7 +491,9 @@ class AiWorker:
                     self.spoke_at[(meeting.get("meeting_id"), agent)] = time.monotonic()
             return
 
-        text = _clean(raw, agent, self.relay.NAMES.get(agent, agent))
+        text = _clean(raw, agent, self.relay.NAMES.get(agent, agent),
+                      ROLLCALL_MAX_REPLY_CHARS if item.get("rollcall")
+                      else MAX_REPLY_CHARS)
         is_pass = not text or text.strip(".!,。 ") .upper() == "PASS"
         if is_pass:
             text = ""
@@ -517,12 +547,13 @@ class AiWorker:
                 break
             if item.get("status") != "pending":
                 continue
-            # 같은 회의에서는 한 번에 한 비서만 발언한다(연속 발언·중복 방지)
+            # 같은 회의에서는 한 번에 한 비서만 발언한다(연속 발언·중복 방지).
+            # 소집 출석 답변은 토론이 아니므로 한 번에 여러 비서가 답해도 된다.
             meeting_key = meeting.get("meeting_id") or item.get("meeting_id")
-            if meeting_key in seen_meetings:
+            if meeting_key in seen_meetings and not item.get("rollcall"):
                 continue
             if meeting.get("mode") == "free" and len(meeting.get("participants") or []) > 1 \
-                    and not mentioned:
+                    and not mentioned and not item.get("rollcall"):
                 if not self._claim(agent, item, meeting):
                     continue
             seen_meetings.add(meeting_key)

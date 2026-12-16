@@ -72,6 +72,37 @@ def find_mentions(text: str) -> list[str]:
     return [a for a in AGENTS if MENTION_PATTERNS[a].search(text or "")]
 
 
+# ---------------------------------------------------------------- 소집 감지
+# "집합"처럼 비서들을 한자리에 부르는 짧은 지시. 토론이 아니라 출석 확인만
+# 필요하므로, 이런 지시에는 비서마다 출석 한 마디(1회)만 받고 이어지는 토론을
+# 걸지 않는다. 안건이 들어오면 그때부터 원래 방식(자유 토론/순서제)대로 돈다.
+ROLLCALL_WORDS = {
+    "집합", "집합해", "집합해라", "집합해줘", "집합해요", "집합하자", "집합하세",
+    "집합하세요", "집합시키자", "소집", "소집해", "소집해라", "소집해줘",
+    "소집하자", "소집하세요", "전원집합", "전원소집", "다모여", "다들모여",
+    "모두모여", "모여", "모여라", "모여봐", "모여줘", "모여주세요", "모이자",
+    "모이세요", "출석", "출석해", "출석체크", "출석확인", "출첵",
+    "다들어와", "다들어와라", "다들어오세요", "다들어왔어", "다들어왔니",
+    "다모였어", "다모였니", "다왔어", "전원출석", "모두출석",
+}
+
+# 위 낱말에 "다들/모두/전원" 머리말이나 "해/해줘/체크" 꼬리말이 붙은 형태까지
+ROLLCALL_PATTERN = re.compile(
+    r"^(?:다들|다|모두|전원|얼른|빨리)?"
+    r"(?:집합|소집|모여|모이|출석|출첵)"
+    r"(?:하자|하세|하세요|해라|해줘|해요|해주세요|해|하고|체크|확인|시키자|왔어|왔니|와라|와)?$"
+)
+ROLLCALL_MAX_CHARS = 12
+
+
+def is_roll_call(text: str) -> bool:
+    """짧은 소집·출석 지시인가. 안건이 섞인 문장은 소집으로 보지 않는다."""
+    compact = re.sub(r"[\s.!?~,·…\"'()\[\]]+", "", text or "").lower()
+    if not compact or len(compact) > ROLLCALL_MAX_CHARS:
+        return False
+    return compact in ROLLCALL_WORDS or bool(ROLLCALL_PATTERN.match(compact))
+
+
 def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
@@ -118,6 +149,7 @@ def _ensure_state(state: dict) -> dict:
     for idx, item in enumerate(state["items"], start=1):
         item.setdefault("seq", idx)
         item.setdefault("display_seq", item["seq"])
+        item.setdefault("rollcall", False)
         item.setdefault("reply_to", None)
         item.setdefault("reply_quote", None)
         item.setdefault("agenda_id", None)
@@ -633,6 +665,8 @@ def new_item(**kwargs) -> dict:
         "message": "",
         "source": "web",
         "kind": "chat",  # chat | summary (요약 카드) | conclusion (결론 카드)
+        # 소집·출석 확인 지시로 만들어진 항목: 답은 1회, 후속 토론 없음
+        "rollcall": False,
         "status": "done",
         "reply": None,
         "passed": False,
@@ -779,8 +813,33 @@ def has_pending(meeting_id: str, source: str) -> bool:
     )
 
 
-def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
-    """자유 토론: 선택된 비서 전원에게 전달 (이미 pending 있으면 지목만 갱신)."""
+def rollcall_prompt(meeting: dict, context: str) -> str:
+    """소집 지시용 프롬프트. 토론을 시작하지 말고 출석만 알리게 한다."""
+    return (
+        f"[소집·출석 확인] 주제: {meeting['topic']}\n{context}\n"
+        "지금은 토론이 아니라 소집 확인 단계입니다. "
+        "정확히 한 문장, 짧게 출석만 알리세요 "
+        "(예: '출석했습니다, 안건 주시면 바로 시작할게요'). "
+        "다른 비서에게 말을 걸거나 토론을 이어가지 말고, 의견·결론 제시도 하지 마세요. "
+        "이 답변 뒤에는 후속 발언 기회가 없습니다."
+    )
+
+
+def queue_free(meeting: dict, message: str, mentioned: list[str],
+               rollcall: bool = False) -> list[dict]:
+    """자유 토론: 선택된 비서 전원에게 전달 (이미 pending 있으면 지목만 갱신).
+
+    rollcall=True면 한 번씩 출석만 답하는 항목으로 만든다(후속 토론 없음).
+    """
+    if rollcall:
+        # 토론 중에 소집이 들어오면 아직 답하지 않은 항목도 출석 확인으로 바꿔
+        # 토론이 이어지지 않게 한다(항목은 늘리지 않고 그대로 사용).
+        for i in store.state["items"]:
+            if (i.get("meeting_id") == meeting["meeting_id"]
+                    and i["status"] == "pending"
+                    and i["source"] in meeting["participants"]):
+                i["rollcall"] = True
+                i["message"] = message
     created = []
     for agent in meeting["participants"]:
         if has_pending(meeting["meeting_id"], agent):
@@ -798,6 +857,7 @@ def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
             source=agent,
             status="pending",
             mode="free",
+            rollcall=rollcall,
             mentioned=[agent] if agent in mentioned else [],
             meeting_id=meeting["meeting_id"],
             topic=meeting["topic"],
@@ -840,7 +900,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.16-ai-worker"
+APP_VERSION = "2026.12.16-rollcall"
 
 
 @app.get("/healthz")
@@ -939,10 +999,12 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                                        + added_participants)
             mentioned = [a for a in find_mentions(body.message)
                          if a in meeting["participants"]]
+            rollcall = is_roll_call(message)
             store.state["items"].append(
                 new_item(
                     message=message, source="web", status="done", acked=True,
                     mode=meeting.get("mode", "free"), mentioned=mentioned,
+                    rollcall=rollcall,
                     meeting_id=meeting["meeting_id"], topic=meeting["topic"],
                     meeting_turns=meeting["meeting_turns"],
                     participants=meeting["participants"],
@@ -959,13 +1021,23 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             meeting["passes"] = []
             meeting["mentioned"] = mentioned
             meeting["last_activity"] = time.time()
-            if meeting.get("mode") == "free":
+            # 소집("집합")이면 출석만 한 번씩 받고 토론은 걸지 않는다.
+            meeting["rollcall"] = rollcall
+            if rollcall:
+                queue_free(
+                    meeting,
+                    rollcall_prompt(meeting, f"대표님: {message}"
+                                    + quote_context(reply_quote)
+                                    + attachment_context(attached)),
+                    mentioned, rollcall=True)
+            elif meeting.get("mode") == "free":
                 queue_free(meeting, free_prompt(
                     meeting, f"대표님: {message}" + quote_context(reply_quote)
                     + attachment_context(attached)),
                     mentioned)
             store.save()
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
+                    "rollcall": rollcall,
                     "mentioned": mentioned, "reply_to": reply_to,
                     "participants": list(meeting["participants"]),
                     "added_participants": added_participants,
@@ -986,6 +1058,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             participants = list(dict.fromkeys(participants + invitees))
         turns = body.meeting_turns or DEFAULT_TURNS[body.mode]
         meeting_id = uuid.uuid4().hex
+        rollcall = is_roll_call(message)
         mentioned = [a for a in find_mentions(body.message) if a in participants]
         # 초대 비서는 @지목받은 것으로 전달돼 바로 합류한다
         mentioned = list(dict.fromkeys(mentioned + invitees))
@@ -1007,6 +1080,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             "conclusion_id": None,
             "agenda_id": agenda["id"] if agenda else None,
             "agenda_title": agenda["title"] if agenda else None,
+            "rollcall": rollcall,
             "seq": store.state["next_seq"],
         }
         set_agenda_status(agenda, "active", meeting_id)
@@ -1015,6 +1089,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             new_item(
                 message=message, source="web", status="done", acked=True,
                 mode=body.mode, mentioned=mentioned,
+                rollcall=rollcall,
                 meeting_id=meeting_id, topic=message,
                 meeting_turns=turns, participants=participants,
                 target=body.target,
@@ -1023,6 +1098,23 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                 attachments=attached,
             )
         )
+        # 소집("집합") 지시는 방식 선택과 상관없이 출석 확인만 한 번씩 받는다.
+        # (이후 안건 지시는 원래 선택한 방식대로 돈다)
+        if rollcall:
+            agenda_line = f"\n[안건] {agenda['title']}" if agenda else ""
+            created = queue_free(
+                meeting,
+                rollcall_prompt(meeting, f"대표님 지시: {message}"
+                                + agenda_line + quote_context(reply_quote)
+                                + attachment_context(attached)),
+                mentioned, rollcall=True,
+            )
+            store.save()
+            return {"meeting_id": meeting_id, "mode": body.mode,
+                    "rollcall": True,
+                    "delivered_to": [i["source"] for i in created],
+                    "mentioned": mentioned, "reply_to": reply_to,
+                    "agenda_id": agenda["id"] if agenda else None}
         if body.mode == "free":
             agenda_line = f"\n[안건] {agenda['title']}" if agenda else ""
             if invitees:
@@ -1245,6 +1337,40 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             "meeting_ended": meeting["ended"]}
 
 
+def _rollcall_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
+    """소집·출석 확인 답변. 비서마다 1회만 남기고 토론을 걸지 않는다.
+
+    토론 발언 수(speech_count)를 올리지 않아 안건 토론의 턴을 지아먹지 않고,
+    후속 발언 기회(다른 비서에게 재전달)도 만들지 않는다.
+    """
+    source = item["source"]
+    queue = meeting.setdefault("claim_queue", [])
+    item["replied_at"] = now_iso()
+    if body.pass_:
+        item["status"] = "done"
+        item["passed"] = True
+        touch_display(item)
+        if source in queue:
+            queue.remove(source)
+        meeting["last_activity"] = time.time()
+        return {"ok": True, "passed": True, "duplicate": False,
+                "attendance": True, "next_turn_id": None,
+                "speech_count": meeting.get("speech_count", 0),
+                "claim_queue": list(queue),
+                "meeting_ended": meeting["ended"]}
+    item["status"] = "done"
+    item["reply"] = body.reply
+    touch_display(item)
+    if source in queue:
+        queue.remove(source)
+    meeting["last_activity"] = time.time()
+    return {"ok": True, "passed": False, "duplicate": False,
+            "attendance": True, "next_turn_id": None,
+            "speech_count": meeting.get("speech_count", 0),
+            "claim_queue": list(queue),
+            "meeting_ended": meeting["ended"]}
+
+
 @app.post("/api/chat/reply", dependencies=[Depends(rate_limit), Depends(require_api_key)])
 def chat_reply(body: ReplyIn):
     with store.lock:
@@ -1259,6 +1385,10 @@ def chat_reply(body: ReplyIn):
         if body.attachments:
             item["attachments"] = resolve_attachments(body.attachments)
         meeting = store.state["meetings"].get(item["meeting_id"] or "")
+        if meeting and not meeting["ended"] and item.get("rollcall"):
+            result = _rollcall_reply(body, item, meeting)
+            store.save()
+            return result
         if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
             result = _free_reply(body, item, meeting)
             store.save()
@@ -1393,6 +1523,7 @@ def feed_payload(agent: bool = False) -> dict:
             "mode": m.get("mode", "free"),
             "meeting_turns": m["meeting_turns"],
             "speech_count": m.get("speech_count", 0),
+            "rollcall": bool(m.get("rollcall")),
             "claim_queue": m.get("claim_queue", []),
             "mentioned": m.get("mentioned", []),
             "waiting_for_claim": (
