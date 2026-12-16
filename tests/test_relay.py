@@ -1270,6 +1270,51 @@ def test_worker_answers_rollcall_once_then_discusses(session_headers, monkeypatc
     assert all(kind == "discussion" for _, kind in calls)
 
 
+def test_worker_anthropic_payload_omits_temperature(monkeypatch):
+    """최신 Claude 모델은 temperature를 거부하므로 Anthropic 요청에 넣지 않는다."""
+    import ai_worker
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"content": [{"type": "text", "text": "확인"}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["json"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    text = ai_worker._anthropic("claude-haiku-5-5", "test-key", "시스템", "사용자")
+
+    assert text == "확인"
+    assert captured["url"] == "https://api.anthropic.com/v1/messages"
+    payload = captured["json"]
+    assert "temperature" not in payload
+    assert payload["model"] == "claude-haiku-5-5"
+    assert payload["max_tokens"] == 512
+    assert payload["system"] == "시스템"
+    assert payload["messages"] == [{"role": "user", "content": "사용자"}]
+    assert captured["headers"]["x-api-key"] == "test-key"
+
+
 def test_rollcall_interrupts_running_discussion(session_headers):
     """토론 중 "집합"이 들어오면 남은 항목도 출석 확인으로 바뀌고 토론이 멈춘다."""
     result = send(session_headers, message="숙소 비교해줘",
