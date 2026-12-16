@@ -7,7 +7,8 @@ import os
 import sys
 import tempfile
 
-os.environ.setdefault("RELAY_SHARED_KEY", "test-shared-key")
+# 테스트는 실행 환경의 실제 키에 흔들리지 않게 고정한다.
+os.environ["RELAY_SHARED_KEY"] = "test-shared-key"
 os.environ.setdefault("GOOGLE_CLIENT_ID", "test-client-id")
 os.environ.setdefault("ALLOWED_EMAILS", "boss@example.com")
 os.environ.setdefault("RATE_LIMIT_PER_MIN", "10000")
@@ -1031,3 +1032,203 @@ def test_nabdori_signal_mention_and_message(session_headers):
     resp = client.post("/api/chat/agent-message", headers=API,
                        json={"source": "nabdori", "message": "납돌이 왔어요"})
     assert resp.status_code == 200, resp.text
+
+
+# ---------------------------------------------------------------- 소집(집합) 출석 모드
+# "집합" 같은 소집 지시에는 비서마다 출석 한 마디(1회)만 받고, 이어지는 토론을
+# 걸지 않는다. 이후 실제 안건이 들어오면 원래 방식대로 자유 토론이 돈다.
+
+def test_is_roll_call_detection():
+    for text in ("집합", "집합!", "집합해줘", "집합해 주세요", "모여", "모여라",
+                 "다들 모여", "소집", "출석", "출석 체크", "출첵",
+                 "다 들어왔어", "다들어왔어", "전원 집합", "다모였어"):
+        assert main.is_roll_call(text), text
+    for text in ("", "   ", "안녕", "집합 건물 관리비 알려줘",
+                 "다음 주 김포 출장 숙소 후보 비교해줘",
+                 "집합하면 참석자 확인할 수 있게 한 번만 답하게 해줘"):
+        assert not main.is_roll_call(text), text
+
+
+def test_rollcall_answers_once_per_agent(session_headers):
+    result = send(session_headers, message="집합",
+                  participants=["gemini", "gpt", "muse"])
+    assert result["rollcall"] is True
+    # 비서마다 딱 1건씩 출석 확인 항목이 간다
+    for agent in ("gemini", "gpt", "muse"):
+        items = pending(agent)
+        assert len(items) == 1
+        assert items[0]["rollcall"] is True
+        assert "소집" in items[0]["message"] and "토론" in items[0]["message"]
+
+    out = reply(pending("gemini")[0]["id"],
+                text="출석했습니다, 안건 주시면 바로 시작할게요.")
+    assert out["attendance"] is True
+    assert out["speech_count"] == 0        # 출석은 토론 턴을 먹지 않는다
+    assert out["meeting_ended"] is False
+    # 후속 발언이 걸리지 않는다: 다른 비서에게 새 항목이 생기지 않는다
+    assert pending("gemini") == []
+    assert len(pending("gpt")) == 1
+    assert len(pending("muse")) == 1
+    meeting = main.store.state["meetings"][result["meeting_id"]]
+    assert meeting["speech_count"] == 0
+    assert meeting["ended"] is False
+
+
+def test_rollcall_reply_does_not_extend_discussion(session_headers):
+    send(session_headers, message="모여", participants=["gemini", "gpt"])
+    reply(pending("gemini")[0]["id"], text="출석했습니다")
+    reply(pending("gpt")[0]["id"], text="출석했습니다")
+    # 모두 답해도 토론·후속 항목 없이 조용히 끝난다
+    assert pending("gemini") == [] and pending("gpt") == []
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    speech = [i for i in feed["items"]
+              if i["source"] != "web" and i.get("reply")]
+    assert len(speech) == 2
+
+
+def test_agenda_after_rollcall_runs_free_discussion(session_headers):
+    result = send(session_headers, message="집합", participants=["gemini", "gpt"])
+    for agent in ("gemini", "gpt"):
+        reply(pending(agent)[0]["id"], text=f"{agent} 출석했습니다")
+    assert pending("gemini") == [] and pending("gpt") == []
+
+    # 같은 방에 실제 안건을 올린다 (진행 중 회의에 개입)
+    resp = client.post("/api/chat/send", headers=session_headers, json={
+        "message": "다음 주 김포 출장 숙소 후보 3곳 비교해줘",
+        "meeting_id": result["meeting_id"],
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["rollcall"] is False
+    for agent in ("gemini", "gpt"):
+        items = pending(agent)
+        assert len(items) == 1
+        assert items[0]["rollcall"] is False
+        assert "자유 토론" in items[0]["message"]
+
+    # 이제부터는 자유 토론: 한 명이 답하면 다른 비서에게 발언 기회가 간다
+    claim(result["meeting_id"], "gemini")
+    out = reply(pending("gemini")[0]["id"], text="가격과 조식 기준으로 비교해보자")
+    assert out["speech_count"] == 1
+    assert len(pending("gpt")) == 1
+    meeting = main.store.state["meetings"][result["meeting_id"]]
+    assert meeting["rollcall"] is False
+
+
+def test_rollcall_ignores_round_mode(session_headers):
+    result = send(session_headers, message="모여", participants=["muse", "gemini"],
+                  mode="round")
+    assert result["rollcall"] is True
+    assert len(pending("muse")) == 1 and len(pending("gemini")) == 1
+    out = reply(pending("muse")[0]["id"], text="출석했습니다")
+    assert out["attendance"] is True
+    assert out["next_turn_id"] is None      # 순서제 체인이 걸리지 않는다
+    assert len(pending("gemini")) == 1
+
+
+def test_rollcall_bad_credit_failure_keeps_meeting_open(session_headers):
+    """출석 답변이 실패해 패스로 정리돼도 회의가 끝나지 않는다(안건 받을 수 있게)."""
+    result = send(session_headers, message="출석", participants=["gemini", "gpt"])
+    out = client.post("/api/chat/reply", headers=API,
+                      json={"id": pending("gemini")[0]["id"], "pass": True})
+    assert out.status_code == 200, out.text
+    assert out.json()["passed"] is True and out.json()["attendance"] is True
+    meeting = main.store.state["meetings"][result["meeting_id"]]
+    assert meeting["ended"] is False
+    assert len(pending("gpt")) == 1
+
+
+def test_worker_rollcall_prompt_stays_on_attendance():
+    import ai_worker
+
+    class FakeRelay:
+        NAMES = {"gemini": "제미나이", "web": "대표님"}
+
+        def recent_context(self, agenda_id=None):
+            return [{"name": "대표님", "source": "web", "text": "집합"}]
+
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 0,
+               "participants": ["gemini", "gpt"], "mentioned": []}
+    system, user = ai_worker.build_prompt(
+        FakeRelay(), {"source": "gemini", "topic": "집합", "rollcall": True},
+        meeting)
+    assert "출석" in system and "한 문장" in system
+    assert "출석만" in user
+    assert "자유 토론" not in user
+
+    # 일반 안건은 기존 자유 토론 프롬프트 그대로
+    system, user = ai_worker.build_prompt(
+        FakeRelay(),
+        {"source": "gemini", "topic": "숙소 비교", "rollcall": False},
+        meeting)
+    assert "자유 토론" in user
+
+
+def test_worker_answers_rollcall_once_then_discusses(session_headers, monkeypatch):
+    """워커까지 포함한 전체 흐름: 소집은 1회씩, 이후 안건은 자유 토론."""
+    import ai_worker
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user):
+        attendance = "출석만" in user
+        calls.append((agent, "attendance" if attendance else "discussion"))
+        if attendance:
+            return "출석했습니다, 안건 주시면 바로 시작할게요."
+        return f"{agent} 의견입니다. 결론 후보: A안이 낫다."
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    result = send(session_headers, message="집합", participants=["gemini", "gpt"])
+    for _ in range(4):
+        worker._tick()
+
+    # 소집에는 비서마다 딱 한 번만, 토론 호출 없이 답한다
+    assert sorted(c[0] for c in calls) == ["gemini", "gpt"]
+    assert [c[1] for c in calls] == ["attendance", "attendance"]
+    assert pending("gemini") == [] and pending("gpt") == []
+
+    # 이후 안건은 자유 토론으로 이어진다
+    calls.clear()
+    resp = client.post("/api/chat/send", headers=session_headers, json={
+        "message": "김포 출장 숙소 후보를 비교해줘",
+        "meeting_id": result["meeting_id"],
+    })
+    assert resp.status_code == 200, resp.text
+    for _ in range(4):
+        worker._tick()
+    meeting = main.store.state["meetings"][result["meeting_id"]]
+    assert meeting["speech_count"] >= 2
+    assert all(kind == "discussion" for _, kind in calls)
+
+
+def test_rollcall_interrupts_running_discussion(session_headers):
+    """토론 중 "집합"이 들어오면 남은 항목도 출석 확인으로 바뀌고 토론이 멈춘다."""
+    result = send(session_headers, message="숙소 비교해줘",
+                  participants=["gemini", "gpt"])
+    claim(result["meeting_id"], "gemini")
+    reply(pending("gemini")[0]["id"], text="가격부터 보자")   # gpt에게 후속 항목
+    assert len(pending("gpt")) == 1
+
+    resp = client.post("/api/chat/send", headers=session_headers, json={
+        "message": "집합", "meeting_id": result["meeting_id"]})
+    assert resp.status_code == 200
+    assert resp.json()["rollcall"] is True
+    # 남아 있던 gpt 항목이 새로 늘지 않고 출석 확인으로 바뀐다
+    items = pending("gpt")
+    assert len(items) == 1
+    assert items[0]["rollcall"] is True
+    assert "소집" in items[0]["message"]
+    # 이미 말한 gemini도 출석 확인 항목을 하나 받는다
+    gemini_items = pending("gemini")
+    assert len(gemini_items) == 1 and gemini_items[0]["rollcall"] is True
+
+    out = reply(items[0]["id"], text="출석했습니다")
+    assert out["attendance"] is True
+    reply(gemini_items[0]["id"], text="출석했습니다")
+    assert pending("gemini") == [] and pending("gpt") == []
+    meeting = main.store.state["meetings"][result["meeting_id"]]
+    assert meeting["speech_count"] == 1        # 토론 발언은 늘지 않는다
+    assert meeting["ended"] is False
