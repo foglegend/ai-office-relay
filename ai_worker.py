@@ -44,7 +44,7 @@ MODEL_ENV = {
 
 # 각 사의 빠르고 안정적인 기본 모델. 환경변수로 덮어쓸 수 있다.
 DEFAULT_MODEL = {
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.5-flash",
     "gpt": "gpt-4o-mini",
     "claude": "claude-3-5-haiku-latest",
     "rok": "grok-3-mini",
