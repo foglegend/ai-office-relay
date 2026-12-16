@@ -81,6 +81,11 @@ DEFAULT_FALLBACK = {
     "rok": "",
 }
 RETRYABLE_STATUS = {404, 429, 500, 502, 503, 504}
+# 제미나이 과부하(429·5xx)·타임아웃은 같은 모델을 짧게 기다렸다 한 번 더 부르고,
+# 그래도 404·429·5xx면 대체 모델(gemini-flash-lite-latest)로 넘어간다.
+GEMINI_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+GEMINI_RETRY_ATTEMPTS = 2          # 모델 하나당 총 시도 횟수(첫 요청 포함)
+GEMINI_RETRY_DELAY_SECONDS = 1.5   # 재시도 전 짧은 대기(초)
 
 MAX_ATTEMPTS = 3            # 같은 항목에 대한 모델 호출 실패 허용 횟수
 STALE_SECONDS = 20 * 60     # 이보다 오래된 pending은 패스로 정리
@@ -476,16 +481,76 @@ def fallback_for(agent: str) -> str:
     return _env(FALLBACK_MODEL_ENV[agent], DEFAULT_FALLBACK[agent]) or ""
 
 
+def _is_gemini_transient(exc: Exception) -> bool:
+    """제미나이 호출의 일시적 과부하(429·5xx)나 타임아웃·전송 오류인지."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in GEMINI_RETRYABLE_STATUS
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+
+def _can_use_fallback(exc: Exception) -> bool:
+    """대체 모델로 넘어갈 만한 오류인지(모델 폐기 404·과부하 429·5xx·타임아웃)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in RETRYABLE_STATUS
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+
+def _gemini_with_retry(model: str, key: str, system: str, user: str,
+                       images: Optional[list[dict]] = None) -> str:
+    """같은 모델을 일시 오류(429·5xx·타임아웃) 시 짧게 기다렸다 한 번 더 부른다.
+
+    16:52 KST 실패처럼 기본 모델이 429를 내고 대체 모델이 503을 내는 경우,
+    대체 모델 호출도 그대로 실패하던 틈을 메운다.
+    """
+    for attempt in range(1, GEMINI_RETRY_ATTEMPTS + 1):
+        try:
+            return _gemini(model, key, system, user, images)
+        except Exception as exc:
+            if attempt >= GEMINI_RETRY_ATTEMPTS or not _is_gemini_transient(exc):
+                raise
+            detail = _http_error_detail(exc)[:160].replace("\n", " ")
+            print(f"[ai-worker] gemini {model} 일시 오류({detail})\n"
+                  f"  {GEMINI_RETRY_DELAY_SECONDS}초 뒤 같은 모델로 재시도")
+            time.sleep(GEMINI_RETRY_DELAY_SECONDS)
+    raise RuntimeError("gemini 재시도 경로를 빠져나옴")
+
+
+def _call_gemini(key: str, model: str, system: str, user: str,
+                 images: Optional[list[dict]] = None) -> str:
+    """제미나이: 같은 모델 재시도 후에도 과부하·폐기면 대체 모델로 넘어간다."""
+    alt = fallback_for("gemini")
+    models = [model]
+    if alt and alt != model:
+        models.append(alt)
+    last_exc: Optional[Exception] = None
+    for index, current in enumerate(models):
+        if index > 0:
+            print(f"[ai-worker] gemini {model} → 대체 모델 {current}로 시도")
+        try:
+            return _gemini_with_retry(current, key, system, user, images)
+        except Exception as exc:
+            last_exc = exc
+            if index >= len(models) - 1 or not _can_use_fallback(exc):
+                raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("gemini 호출 실패")
+
+
 def call_model(agent: str, system: str, user: str,
                images: Optional[list[dict]] = None) -> str:
     """비서 한 명의 API를 호출해 답변 텍스트를 돌려준다. 실패는 예외로 올린다.
 
-    과부하·모델 폐기 응답이면 대체 모델로 한 번 더 시도한다.
+    제미나이는 일시 오류 시 짧은 대기 후 한 번 더 시도하고, 그래도 안 되면
+    대체 모델로 넘어간다. 다른 비서는 과부하·모델 폐기 응답이면 대체 모델로
+    한 번 더 시도한다.
     """
     key = api_key(agent)
     if not key:
         raise RuntimeError(f"{KEY_ENV[agent]} 없음")
     model = model_for(agent)
+    if agent == "gemini":
+        return _call_gemini(key, model, system, user, images)
     try:
         return _dispatch(agent, model, key, system, user, images)
     except httpx.HTTPStatusError as exc:
