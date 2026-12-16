@@ -1507,7 +1507,7 @@ def test_worker_pass_rule_is_narrowed():
 # ---------------------------------------------------------------- 이미지(Vision)
 
 def test_worker_prepare_vision_image_resizes_large_photo():
-    """7MB급 큰 사진도 긴 변 1600px 이하·2MB 이하 JPEG(base64)로 줄인다."""
+    """7MB급 큰 사진도 긴 변 2048px 이하·2MB 이하 JPEG(base64)로 줄인다."""
     import base64
     import io
 
@@ -1529,7 +1529,8 @@ def test_worker_prepare_vision_image_resizes_large_photo():
     assert max(out["width"], out["height"]) <= ai_worker.VISION_MAX_SIDE
     decoded = Image.open(io.BytesIO(base64.b64decode(out["data"])))
     assert decoded.format == "JPEG"
-    assert max(decoded.size) <= 1600
+    assert max(decoded.size) <= ai_worker.VISION_MAX_SIDE
+    assert ai_worker.VISION_MAX_SIDE >= 2048
     # 작은 사진과 투명 PNG도 JPEG로 정규화된다
     small = io.BytesIO()
     Image.new("RGBA", (320, 200), (255, 0, 0, 0)).save(small, format="PNG")
@@ -1538,6 +1539,51 @@ def test_worker_prepare_vision_image_resizes_large_photo():
     assert (out2["width"], out2["height"]) == (320, 200)
     # 깨진 데이터는 조용히 건너뛴다
     assert ai_worker.prepare_vision_image(b"not-an-image") is None
+
+
+def test_worker_vision_type_guide_distinguishes_document_and_scene():
+    """사진 유형 구분 지침: 글자 중심 사진은 배경 묘사 금지·텍스트 직접 읽기,
+    시각 대상이 주제인 사진만 배경·분위기 분석."""
+    import ai_worker
+
+    guide = ai_worker.VISION_TYPE_GUIDE
+    # 1) 문서·영수증·화면 캡처 등 글자 중심
+    for word in ("문서", "서류", "표", "영수증", "화면 캡처", "메모"):
+        assert word in guide
+    assert "책상·배경·촬영 장소" in guide
+    assert "주변 묘사는 하지 마라" in guide
+    assert "텍스트·수치·조항" in guide
+    assert "직접 읽어서" in guide
+    assert "인용" in guide
+    # 2) 시각 대상이 주제인 사진만 배경·위치·분위기 분석
+    for word in ("풍경", "장소", "음식", "제품", "인물"):
+        assert word in guide
+    assert "배경·위치·분위기·외관" in guide
+    # 읽히지 않는 글자는 읽은 책하지 않는다
+    assert "흐리" in guide and "밝혀라" in guide
+
+
+def test_worker_vision_type_guide_absent_without_images(
+        session_headers, monkeypatch):
+    """사진이 없는 일반 텍스트 발언에는 사진 유형 지침이 붙지 않는다."""
+    import ai_worker
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append({"user": user, "images": list(images or [])})
+        return "확인했다."
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+    send(session_headers, message="사진 없는 안건 토론을 시작합니다",
+         participants=["gemini"])
+    worker._tick()
+    assert len(calls) == 1
+    assert calls[0]["images"] == []
+    assert "첨부 사진" not in calls[0]["user"]
+    assert "주변 묘사는 하지 마라" not in calls[0]["user"]
 
 
 def test_worker_gemini_includes_inline_image(monkeypatch):
@@ -1717,8 +1763,12 @@ def test_worker_vision_sends_image_on_discussion_but_not_rollcall(
     assert sent[0]["media_type"] == "image/jpeg"
     assert sent[0]["size"] <= ai_worker.VISION_MAX_IMAGE_BYTES
     decoded = Image.open(_io.BytesIO(base64.b64decode(sent[0]["data"])))
-    assert max(decoded.size) <= 1600
+    assert max(decoded.size) <= ai_worker.VISION_MAX_SIDE
     assert "첨부 사진" in calls[1]["user"]
+    # 사진 유형 구분 지침도 함께 들어간다
+    assert "문서·서류·표·영수증·화면 캡처·메모" in calls[1]["user"]
+    assert "주변 묘사는 하지 마라" in calls[1]["user"]
+    assert "풍경·장소·음식·제품·인물" in calls[1]["user"]
 
     # 3) 다시 소집이 들어오면 같은 회의의 사진이 있어도 붙이지 않는다
     resp = client.post("/api/chat/send", headers=session_headers, json={
