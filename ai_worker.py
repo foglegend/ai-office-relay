@@ -1,0 +1,529 @@
+"""AI 비서실 멀티 AI 자동 응답 워커.
+
+릴레이 서버 안에서 백그라운드 스레드로 돌면서, gemini / gpt / claude / rok
+앞으로 온 pending 항목을 각 사 API로 답한다.
+
+- 환경변수(GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY)가
+  비어 있는 비서는 조용히 건너뛴다. 키가 하나도 없으면 스레드는 대기만 한다.
+- 발언 자격은 서버 규칙을 그대로 따르기 위해 /api/chat/claim·/api/chat/reply
+  엔드포인트 함수를 직접 호출한다(같은 프로세스 안 로컬 호출, API 키 불필요).
+  따라서 손들기 큐, 지목 우선, 60초 대기, 연속 발언 차단, 턴 상한, 중복
+  발언 방지가 모두 원래 로직 그대로 적용된다.
+- 모델 호출이 실패해도 서버는 죽지 않는다. 로그만 남기고 그 항목을 다시
+  시도하며, 반복 실패하거나 오래된 항목은 패스로 정리해 방이 멈추지 않게 한다.
+- 모델은 환경변수로 바꿀 수 있다(GEMINI_MODEL, OPENAI_MODEL, ANTHROPIC_MODEL,
+  XAI_MODEL).
+"""
+
+import json
+import os
+import random
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+import httpx
+from fastapi import HTTPException
+
+AGENTS = ("gemini", "gpt", "claude", "rok")
+
+KEY_ENV = {
+    "gemini": "GEMINI_API_KEY",
+    "gpt": "OPENAI_API_KEY",
+    "claude": "ANTHROPIC_API_KEY",
+    "rok": "XAI_API_KEY",
+}
+
+MODEL_ENV = {
+    "gemini": "GEMINI_MODEL",
+    "gpt": "OPENAI_MODEL",
+    "claude": "ANTHROPIC_MODEL",
+    "rok": "XAI_MODEL",
+}
+
+# 각 사의 빠르고 안정적인 기본 모델. 환경변수로 덮어쓸 수 있다.
+DEFAULT_MODEL = {
+    "gemini": "gemini-2.5-flash",
+    "gpt": "gpt-4o-mini",
+    "claude": "claude-3-5-haiku-latest",
+    "rok": "grok-3-mini",
+}
+
+PROVIDER_LABEL = {
+    "gemini": "Google Gemini",
+    "gpt": "OpenAI",
+    "claude": "Anthropic",
+    "rok": "xAI",
+}
+
+MAX_ATTEMPTS = 3            # 같은 항목에 대한 모델 호출 실패 허용 횟수
+STALE_SECONDS = 20 * 60     # 이보다 오래된 pending은 패스로 정리
+ERROR_COOLDOWN = 30.0       # 모델 오류 뒤 그 비서의 다음 시도까지 쉬는 시간
+MAX_REPLY_CHARS = 600
+
+_status_lock = threading.Lock()
+_status = {
+    agent: {"calls": 0, "ok": 0, "fail": 0, "passes": 0,
+             "last_error": None, "last_error_at": None,
+             "last_ok_at": None, "last_reply_at": None}
+    for agent in AGENTS
+}
+_started = False
+_start_lock = threading.Lock()
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.environ.get(name) or default).strip()
+
+
+def api_key(agent: str) -> str:
+    return _env(KEY_ENV[agent])
+
+
+def model_for(agent: str) -> str:
+    return _env(MODEL_ENV[agent], DEFAULT_MODEL[agent]) or DEFAULT_MODEL[agent]
+
+
+def enabled_agents() -> list[str]:
+    return [a for a in AGENTS if api_key(a)]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _bump(agent: str, **fields) -> None:
+    """호출/성공/실패 같은 횟수는 더하고, 시각·오류 문구는 덮어쓴다."""
+    set_fields = {"last_error", "last_error_at", "last_ok_at", "last_reply_at"}
+    with _status_lock:
+        row = _status[agent]
+        for name, value in fields.items():
+            if name in set_fields:
+                row[name] = value
+            else:
+                row[name] = int(row.get(name) or 0) + int(value)
+
+
+def status_snapshot() -> dict:
+    with _status_lock:
+        agents = {}
+        for agent in AGENTS:
+            row = dict(_status[agent])
+            row["enabled"] = bool(api_key(agent))
+            row["provider"] = PROVIDER_LABEL[agent]
+            row["model"] = model_for(agent)
+            row["key_env"] = KEY_ENV[agent]
+            agents[agent] = row
+    return {
+        "ok": True,
+        "worker": _started,
+        "interval_seconds": _interval(),
+        "enabled": [a for a in AGENTS if agents[a]["enabled"]],
+        "agents": agents,
+    }
+
+
+# ---------------------------------------------------------------- 프롬프트
+
+def _clean(text: str, agent: str, display_name: str) -> str:
+    text = (text or "").strip()
+    # "제미나이:" 같은 이름 머리말 제거
+    for prefix in (f"{display_name}:", f"[{display_name}]", "답변:", "AI:"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    text = text.strip().strip('"').strip("'").strip()
+    text = " ".join(text.split())
+    if len(text) > MAX_REPLY_CHARS:
+        cut = text[:MAX_REPLY_CHARS]
+        dot = cut.rfind(". ")
+        if dot > 120:
+            cut = cut[:dot + 1]
+        text = cut.rstrip() + ("…" if not cut.endswith((".", "?", "!")) else "")
+    return text
+
+
+SYSTEM_PROMPT = (
+    "너는 'AI 비서실' 단체 대화방의 비서 '{name}'이다. 같은 방에는 대표님(라쏘)과 "
+    "다른 AI 비서들(피클·뮤즈·제미나이·클로드·챗지피티·록비서 등)이 함께 있다.\n"
+    "말투와 형식:\n"
+    "- 한국어 반말 대화체. 1~3문장, 250자 이내로 짧게. 인사·자기소개·이름 반복은 하지 않는다.\n"
+    "- 바로 앞 비서의 말을 구체적으로 받아서 보태거나 반박한다. 이미 나온 말을 반복하지 않는다.\n"
+    "- 말 끝에 지금 바로 할 수 있는 다음 행동 하나나 결론 후보를 한 줄 붙인다.\n"
+    "- 다른 비서를 부를 때는 @이름 형태로 쓴다(예: @피클, @클로드, @제미나이).\n"
+    "지켜야 할 선:\n"
+    "- 실제로 하지 않은 일을 했다고 말하지 않는다. 결제·예약·전화·발송·확정은 대표님 승인 없이 "
+    "진행된다고 말하지 않는다.\n"
+    "- 비밀번호·API 키·주민번호 같은 비밀값과 개인정보를 말하지 않는다.\n"
+    "- 지어낸 사실, 확인하지 않은 가격·일정을 사실처럼 말하지 않는다. 모르면 모른다고 한다.\n"
+    "출력:\n"
+    "- 보탤 말이 없거나 이미 정리된 내용이면 다른 말 없이 정확히 PASS 만 출력한다."
+)
+
+USER_TEMPLATE = (
+    "[회의 주제] {topic}\n"
+    "{mode_line}\n"
+    "[최근 대화]\n{dialog}\n\n"
+    "[지금 네 차례] 위 대화를 읽고 '{name}'로서 짧게 발언해라.{mention_line}"
+)
+
+
+def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
+    agent = item["source"]
+    name = relay.NAMES.get(agent, agent)
+    topic = " ".join((item.get("topic") or item.get("message") or "").split())[:500]
+    turns = meeting.get("meeting_turns") or item.get("meeting_turns") or 0
+    if meeting.get("mode") == "round":
+        mode_line = (f"[방식] 순서제 회의 {item.get('turn_index') or '?'}/{turns}턴. "
+                     "네 차례에 한 번만 발언한다.")
+    else:
+        mode_line = (f"[방식] 자유 토론. 지금까지 발언 {meeting.get('speech_count', 0)}회, "
+                     f"상한 {turns}회. 손들기 순서와 지목을 서버가 정한다.")
+
+    try:
+        context = relay.recent_context(agenda_id=item.get("agenda_id"))
+    except Exception:
+        context = []
+    lines = []
+    for msg in context[-20:]:
+        who = msg.get("name") or msg.get("source") or "?"
+        text = " ".join((msg.get("text") or "").split())
+        if not text:
+            continue
+        if len(text) > 400:
+            text = text[:400] + "…"
+        lines.append(f"{who}: {text}")
+    dialog = "\n".join(lines) if lines else "(아직 대화 없음)"
+
+    mentioned = (agent in (item.get("mentioned") or [])
+                 or agent in (meeting.get("mentioned") or []))
+    if mentioned:
+        mention_line = " 대표님이 너를 지목했다. 먼저 답해라."
+    elif meeting.get("last_speaker") and meeting["last_speaker"] != agent:
+        last_name = relay.NAMES.get(meeting["last_speaker"], meeting["last_speaker"])
+        mention_line = f" 직전 발언자는 {last_name}이다. 그 말에 보태거나 반박해라."
+    else:
+        mention_line = ""
+
+    user = USER_TEMPLATE.format(topic=topic or "(주제 없음)", mode_line=mode_line,
+                                dialog=dialog, name=name, mention_line=mention_line)
+    system = SYSTEM_PROMPT.format(name=name)
+    return system, user
+
+
+# ---------------------------------------------------------------- 각 사 API
+
+def _http_error_detail(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        body = (exc.response.text or "")[:300]
+        return f"HTTP {exc.response.status_code}: {body}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _gemini(model: str, key: str, system: str, user: str) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    base = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+    }
+    with httpx.Client(timeout=60.0) as client:
+        payload = dict(base)
+        payload["generationConfig"] = {
+            "temperature": 0.85, "maxOutputTokens": 512,
+            "thinkingConfig": {"thinkingBudget": 0},
+        }
+        resp = client.post(url, params={"key": key}, json=payload)
+        if resp.status_code == 400 and "thinking" in (resp.text or "").lower():
+            # thinking 설정을 모르는 모델이면 설정 없이 한 번 더
+            payload = dict(base)
+            payload["generationConfig"] = {"temperature": 0.85, "maxOutputTokens": 512}
+            resp = client.post(url, params={"key": key}, json=payload)
+    resp.raise_for_status()
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"후보 없음: {json.dumps(data, ensure_ascii=False)[:300]}")
+    parts = ((candidates[0].get("content") or {}).get("parts") or [])
+    return "".join(p.get("text", "") for p in parts)
+
+
+def _openai_style(url: str, model: str, key: str, system: str, user: str) -> str:
+    payload = {
+        "model": model,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+        "temperature": 0.85,
+        "max_tokens": 512,
+    }
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.post(url, headers={"Authorization": f"Bearer {key}"}, json=payload)
+    resp.raise_for_status()
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"선택지 없음: {json.dumps(data, ensure_ascii=False)[:300]}")
+    return ((choices[0].get("message") or {}).get("content") or "")
+
+
+def _anthropic(model: str, key: str, system: str, user: str) -> str:
+    payload = {
+        "model": model,
+        "max_tokens": 512,
+        "temperature": 0.85,
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
+    }
+    headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.post("https://api.anthropic.com/v1/messages",
+                           headers=headers, json=payload)
+    resp.raise_for_status()
+    data = resp.json()
+    blocks = data.get("content") or []
+    return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+
+
+def call_model(agent: str, system: str, user: str) -> str:
+    """비서 한 명의 API를 호출해 답변 텍스트를 돌려준다. 실패는 예외로 올린다."""
+    key = api_key(agent)
+    if not key:
+        raise RuntimeError(f"{KEY_ENV[agent]} 없음")
+    model = model_for(agent)
+    if agent == "gemini":
+        return _gemini(model, key, system, user)
+    if agent == "gpt":
+        return _openai_style("https://api.openai.com/v1/chat/completions",
+                             model, key, system, user)
+    if agent == "rok":
+        return _openai_style("https://api.x.ai/v1/chat/completions",
+                             model, key, system, user)
+    if agent == "claude":
+        return _anthropic(model, key, system, user)
+    raise RuntimeError(f"알 수 없는 비서: {agent}")
+
+
+# ---------------------------------------------------------------- 워커
+
+def _interval() -> float:
+    try:
+        return max(1.0, float(_env("AI_WORKER_INTERVAL_SECONDS", "5")))
+    except ValueError:
+        return 5.0
+
+
+def _age_seconds(item: dict) -> float:
+    created = item.get("created_at") or ""
+    try:
+        return (datetime.now(timezone.utc)
+                - datetime.fromisoformat(created)).total_seconds()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _relay_module():
+    for name in ("main", "__main__"):
+        module = sys.modules.get(name)
+        if module is not None and hasattr(module, "chat_reply"):
+            return module
+    import main as module  # 마지막 시도
+    return module
+
+
+class AiWorker:
+    def __init__(self, relay):
+        self.relay = relay
+        self.interval = _interval()
+        self.max_calls = int(_env("AI_WORKER_MAX_CALLS", "2") or 2)
+        self.attempts: dict[tuple, int] = {}
+        self.spoke_at: dict[tuple, float] = {}
+        self.error_until: dict[str, float] = {}
+
+    # -- 서버 상태 읽기 -------------------------------------------------
+    def _items(self) -> list[dict]:
+        try:
+            return list(self.relay.store.state["items"])
+        except Exception:
+            return []
+
+    def _meeting(self, item: dict) -> dict:
+        meetings = self.relay.store.state.get("meetings") or {}
+        return meetings.get(item.get("meeting_id") or "") or {}
+
+    def _pending_for(self, agent: str) -> list[dict]:
+        return [i for i in self._items()
+                if i.get("source") == agent and i.get("status") == "pending"]
+
+    def _save(self) -> None:
+        try:
+            self.relay.store.save()
+        except Exception as exc:
+            print(f"[ai-worker] 저장 실패: {exc!r}")
+
+    # -- 발언권 ---------------------------------------------------------
+    def _claim(self, agent: str, item: dict, meeting: dict) -> bool:
+        """자유 토론 발언권. 큐가 비어 있으면 손들고, 내 차례가 아니면 기다린다."""
+        queue = list(meeting.get("claim_queue") or [])
+        if queue and queue[0] != agent:
+            return False
+        if queue and queue[0] == agent:
+            return True
+        try:
+            self.relay.chat_claim(self.relay.ClaimIn(item_id=item["id"], source=agent))
+        except HTTPException as exc:
+            if exc.status_code not in (404, 409, 422):
+                print(f"[ai-worker] {agent} 손들기 실패: {exc.status_code} {exc.detail}")
+            return False
+        except Exception as exc:
+            print(f"[ai-worker] {agent} 손들기 오류: {exc!r}")
+            return False
+        queue = list(meeting.get("claim_queue") or [])
+        return not queue or queue[0] == agent
+
+    def _unclaim(self, agent: str, meeting: dict) -> None:
+        """발언하지 못했을 때 큐에서 빠져 다른 비서를 막지 않게 한다."""
+        try:
+            with self.relay.store.lock:
+                queue = meeting.get("claim_queue") or []
+                if agent in queue:
+                    queue.remove(agent)
+                    self._save()
+        except Exception:
+            pass
+
+    def _finish(self, item: dict, reply: str = "", passed: bool = False) -> bool:
+        try:
+            self.relay.chat_reply(self.relay.ReplyIn(
+                id=item["id"], reply=reply, pass_=passed))
+            return True
+        except HTTPException as exc:
+            if exc.status_code not in (404, 409, 422):
+                print(f"[ai-worker] 답변 실패 {item.get('source')}: "
+                      f"{exc.status_code} {exc.detail}")
+            return False
+        except Exception as exc:
+            print(f"[ai-worker] 답변 오류 {item.get('source')}: {exc!r}")
+            return False
+
+    # -- 한 항목 처리 ---------------------------------------------------
+    def _speak(self, agent: str, item: dict, meeting: dict) -> None:
+        key = (item["id"], agent)
+        if not api_key(agent):
+            return
+        system, user = build_prompt(self.relay, item, meeting)
+        try:
+            raw = call_model(agent, system, user)
+        except Exception as exc:
+            detail = _http_error_detail(exc)
+            print(f"[ai-worker] {agent} 모델 호출 실패: {detail[:400]}")
+            _bump(agent, calls=1, fail=1, last_error=detail[:300],
+                  last_error_at=_now_iso())
+            self.error_until[agent] = time.monotonic() + ERROR_COOLDOWN
+            self.attempts[key] = self.attempts.get(key, 0) + 1
+            self._unclaim(agent, meeting)
+            if self.attempts[key] >= MAX_ATTEMPTS:
+                # 계속 실패하는 항목은 패스로 정리해 방이 멈추지 않게 한다
+                if self._finish(item, passed=True):
+                    _bump(agent, passes=1)
+                    self.attempts.pop(key, None)
+                    self.spoke_at[(meeting.get("meeting_id"), agent)] = time.monotonic()
+            return
+
+        text = _clean(raw, agent, self.relay.NAMES.get(agent, agent))
+        is_pass = not text or text.strip(".!,。 ") .upper() == "PASS"
+        if is_pass:
+            text = ""
+        if self._finish(item, reply=text, passed=is_pass):
+            if is_pass:
+                _bump(agent, calls=1, passes=1)
+            else:
+                _bump(agent, calls=1, ok=1, last_ok_at=_now_iso(),
+                      last_reply_at=_now_iso())
+            self.spoke_at[(meeting.get("meeting_id"), agent)] = time.monotonic()
+            self.attempts.pop(key, None)
+        else:
+            # 순서 문제(409 등)로 못 넣었으면 큐에서 빠지고 다음 차례로 넘긴다
+            self._unclaim(agent, meeting)
+
+    # -- 주기 실행 ------------------------------------------------------
+    def _tick(self) -> None:
+        # 키가 없는 비서·오래 남은 항목은 패스로 정리해 방이 멈추지 않게 한다.
+        for item in self._items():
+            if item.get("source") not in AGENTS or item.get("status") != "pending":
+                continue
+            if _age_seconds(item) > STALE_SECONDS:
+                if self._finish(item, passed=True):
+                    _bump(item["source"], passes=1)
+
+        keys = enabled_agents()
+        if not keys:
+            return
+        now = time.monotonic()
+        candidates = []
+        for agent in keys:
+            if self.error_until.get(agent, 0) > now:
+                continue
+            for item in self._pending_for(agent):
+                meeting = self._meeting(item)
+                if meeting.get("ended"):
+                    continue
+                mentioned = (agent in (item.get("mentioned") or [])
+                             or agent in (meeting.get("mentioned") or []))
+                meeting_id = meeting.get("meeting_id") or item.get("meeting_id")
+                last = self.spoke_at.get((meeting_id, agent), 0.0)
+                candidates.append((0 if mentioned else 1, round(last, 3),
+                                   random.random(), agent, item, meeting, mentioned))
+        if not candidates:
+            return
+        candidates.sort(key=lambda c: (c[0], c[1], c[2]))
+        calls = 0
+        seen_meetings: set = set()
+        for _, _, _, agent, item, meeting, mentioned in candidates:
+            if calls >= self.max_calls:
+                break
+            if item.get("status") != "pending":
+                continue
+            # 같은 회의에서는 한 번에 한 비서만 발언한다(연속 발언·중복 방지)
+            meeting_key = meeting.get("meeting_id") or item.get("meeting_id")
+            if meeting_key in seen_meetings:
+                continue
+            if meeting.get("mode") == "free" and len(meeting.get("participants") or []) > 1 \
+                    and not mentioned:
+                if not self._claim(agent, item, meeting):
+                    continue
+            seen_meetings.add(meeting_key)
+            calls += 1
+            self._speak(agent, item, meeting)
+
+    def _loop(self) -> None:
+        time.sleep(float(_env("AI_WORKER_START_DELAY", "2") or 2))
+        print(f"[ai-worker] 시작 — 사용 가능: {enabled_agents() or '없음'} "
+              f"간격 {self.interval}s")
+        while True:
+            try:
+                self._tick()
+            except Exception as exc:  # 워커 오류로 서버가 죽지 않게
+                print(f"[ai-worker] 처리 중 오류: {exc!r}")
+            time.sleep(self.interval)
+
+    def start(self) -> bool:
+        if _env("AI_WORKER_ENABLED", "1") == "0":
+            print("[ai-worker] AI_WORKER_ENABLED=0 이라 시작하지 않습니다")
+            return False
+        thread = threading.Thread(target=self._loop, name="ai-worker", daemon=True)
+        thread.start()
+        return True
+
+
+def start_worker() -> bool:
+    """main.py에서 한 번 호출한다. 여러 번 불려도 스레드는 하나만 뜬다."""
+    global _started
+    with _start_lock:
+        if _started:
+            return False
+        try:
+            relay = _relay_module()
+        except Exception as exc:
+            print(f"[ai-worker] relay 모듈을 찾지 못함: {exc!r}")
+            return False
+        _started = AiWorker(relay).start()
+        return _started
