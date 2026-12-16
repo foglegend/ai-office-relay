@@ -1343,3 +1343,162 @@ def test_rollcall_interrupts_running_discussion(session_headers):
     meeting = main.store.state["meetings"][result["meeting_id"]]
     assert meeting["speech_count"] == 1        # 토론 발언은 늘지 않는다
     assert meeting["ended"] is False
+
+
+def test_worker_gemini3_payload_omits_deprecated_fields(monkeypatch):
+    """Gemini 3.x는 temperature와 thinkingBudget을 거부한다(HTTP 400 INVALID_ARGUMENT).
+
+    출석처럼 짧은 프롬프트는 통과하다가 긴 안건 프롬프트에서 400이 났으므로,
+    Gemini 3.x 요청에는 그 두 필드를 보내지 않고 thinkingLevel만 보낸다.
+    """
+    import ai_worker
+
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = str(body)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise AssertionError(f"Gemini 400: {self.text}")
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, params=None, json=None):
+            calls.append({"url": url, "params": params, "json": json})
+            gc = (json or {}).get("generationConfig") or {}
+            deprecated = ("temperature" in gc or "topP" in gc or "topK" in gc
+                          or "thinkingBudget" in (gc.get("thinkingConfig") or {}))
+            if deprecated:
+                return FakeResponse(400, {"error": {
+                    "code": 400, "status": "INVALID_ARGUMENT",
+                    "message": "Request contains an invalid argument."}})
+            return FakeResponse(200, {"candidates": [
+                {"content": {"parts": [{"text": "확인"}]}}]})
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    long_user = "[회의 주제] 집합\n" + "긴 안건 프롬프트 " * 400
+    text = ai_worker._gemini("gemini-3.5-flash", "test-key", "시스템", long_user)
+
+    assert text == "확인"
+    assert len(calls) == 1          # 400 재시도 없이 첫 요청이 통과해야 한다
+    assert calls[0]["url"] == (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-3.5-flash:generateContent")
+    assert calls[0]["params"] == {"key": "test-key"}
+    payload = calls[0]["json"]
+    assert payload["system_instruction"] == {"parts": [{"text": "시스템"}]}
+    assert payload["contents"] == [
+        {"role": "user", "parts": [{"text": long_user}]}]
+    gc = payload["generationConfig"]
+    assert "temperature" not in gc
+    assert gc["maxOutputTokens"] == 512
+    assert "thinkingBudget" not in gc["thinkingConfig"]
+    assert gc["thinkingConfig"]["thinkingLevel"] in {
+        "MINIMAL", "LOW", "MEDIUM", "HIGH"}
+
+
+def test_worker_gemini_retries_without_generation_config_on_400(monkeypatch):
+    """모델이 thinking 설정까지 거부해 400을 돌려도 설정을 뺀 두 번째 요청으로 답한다."""
+    import ai_worker
+
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = str(body)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise AssertionError(f"Gemini 400: {self.text}")
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, params=None, json=None):
+            calls.append(json)
+            if len(calls) == 1:
+                return FakeResponse(400, {"error": {
+                    "code": 400, "status": "INVALID_ARGUMENT",
+                    "message": "Request contains an invalid argument."}})
+            return FakeResponse(200, {"candidates": [
+                {"content": {"parts": [{"text": "확인"}]}}]})
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    text = ai_worker._gemini("gemini-3.5-flash", "test-key", "시스템", "사용자")
+
+    assert text == "확인"
+    assert len(calls) == 2
+    assert "temperature" not in calls[0]["generationConfig"]
+    assert "thinkingBudget" not in calls[0]["generationConfig"]["thinkingConfig"]
+    assert calls[1]["generationConfig"] == {"maxOutputTokens": 512}
+
+
+def test_worker_gemini_legacy_model_keeps_thinking_budget():
+    """Gemini 2.5 이하 모델은 기존처럼 temperature와 thinkingBudget 0을 쓴다."""
+    import ai_worker
+
+    gc = ai_worker._gemini_generation_config("gemini-2.5-flash")
+    assert gc["temperature"] == 0.85
+    assert gc["maxOutputTokens"] == 512
+    assert gc["thinkingConfig"] == {"thinkingBudget": 0}
+
+
+def test_worker_pass_rule_is_narrowed():
+    """PASS는 앞선 발언과 완전히 겹칠 때만 — '모른다'는 이유만으로 턴을 넘기지 않는다."""
+    import ai_worker
+
+    class FakeRelay:
+        NAMES = {"claude": "클로드", "web": "대표님"}
+
+        def recent_context(self, agenda_id=None):
+            return [{"name": "대표님", "source": "web", "text": "안건을 토론해줘"}]
+
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 0,
+               "participants": ["claude", "gemini"], "mentioned": []}
+    system, user = ai_worker.build_prompt(
+        FakeRelay(), {"source": "claude", "topic": "안건", "rollcall": False},
+        meeting)
+
+    for text in (system, user):
+        assert "PASS는 앞선 발언과 내용이 완전히 겹칠 때만" in text
+        assert "논리적 허점·전제 점검·장단점·리스크·확인 필요 사항" in text
+        assert "PASS하지 말고 핵심 1~3문장으로 반드시 답한다" in text
+    # 모르면 모른다고 밝히는 원칙은 유지하되, 그것만으로 PASS하지 않는다
+    assert "'모르겠다', '추가 확인이 필요하다'" in system
+    assert "그 이유만으로 턴 전체를 PASS하지 않는다" in system
+    assert "모른다는 이유만으로 PASS하지 않는다" in user
+    # 예전의 넓은 PASS 규칙은 사라졌다
+    assert "보탤 말이 없거나 이미 정리된 내용이면" not in system
+
+    # 출석 확인 프롬프트에는 PASS 규칙이 들어가지 않는다
+    rs, ru = ai_worker.build_prompt(
+        FakeRelay(), {"source": "claude", "topic": "집합", "rollcall": True},
+        meeting)
+    assert "PASS" not in rs and "PASS" not in ru
