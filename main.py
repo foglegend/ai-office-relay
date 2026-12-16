@@ -840,12 +840,23 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.15-agenda-hide"
+APP_VERSION = "2026.12.16-ai-worker"
 
 
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "storage": store.backend, "version": APP_VERSION}
+
+
+@app.get("/api/chat/ai-status", dependencies=[Depends(require_api_key)])
+def chat_ai_status():
+    """멀티 AI 자동 응답 워커 상태. 키가 설정된 비서와 마지막 호출 결과만 보여준다."""
+    try:
+        from ai_worker import status_snapshot
+
+        return status_snapshot()
+    except Exception as exc:  # 워커 모듈이 없어도 서버는 살아 있게
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 # ---------------------------------------------------------------- 공개 카운터
@@ -1812,3 +1823,14 @@ def chat_summarize(email: str = Depends(require_session)):
         store.state["items"].append(item)
         store.save()
     return {"ok": True, "duplicate": False, "id": item["id"]}
+
+
+# ---------------------------------------------------------------- 자동 응답 워커
+# gemini·gpt·claude·rok 앞으로 온 pending을 각 사 API로 답하는 백그라운드 스레드.
+# 키가 없는 비서는 건너뛰고, 워커가 뜨지 못해도 서버는 그대로 동작한다.
+try:
+    from ai_worker import start_worker as _start_ai_worker
+
+    _start_ai_worker()
+except Exception as _ai_worker_exc:  # pragma: no cover - 배포 안전장치
+    print(f"[ai-worker] 시작하지 못했습니다: {_ai_worker_exc!r}")
