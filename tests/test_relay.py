@@ -1163,6 +1163,72 @@ def test_worker_rollcall_prompt_stays_on_attendance():
     assert "자유 토론" in user
 
 
+def test_worker_agenda_prompt_applies_answer_guidelines():
+    """일반 안건·토론 답변에는 대표님 맞춤 답변 지침 7개가 시스템 프롬프트에 다 들어간다."""
+    import ai_worker
+
+    class FakeRelay:
+        NAMES = {"gemini": "제미나이", "web": "대표님"}
+
+        def recent_context(self, agenda_id=None):
+            return [{"name": "대표님", "source": "web", "text": "숙소 비교해줘"}]
+
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 0,
+               "participants": ["gemini", "gpt"], "mentioned": []}
+    system, user = ai_worker.build_prompt(
+        FakeRelay(),
+        {"source": "gemini", "topic": "숙소 비교", "rollcall": False},
+        meeting)
+
+    # 지침 1~7 각각의 핵심 문구가 모두 반영된다
+    for keyword in ("아부하지 않는다",                 # 1
+                    "팩트체크", "사실확인", "교차검증", "재검토",
+                    "관련 링크", "답변하는 날짜 기준 최신",
+                    "사실처럼 단정하지 않는다", "모르겠다",
+                    "단서 정보가 더 필요하다", "알아야 할 중요 내용",
+                    "무조건 동의하지 않는다", "논리적 허점",
+                    "뉘앙스에 따라 말을 바꾸지",                 # 3
+                    "장단점", "비용", "효과", "추천",           # 4
+                    "금액", "비율", "기간", "확률",             # 5
+                    "전제", "사실 오류", "먼저 바로잡는다",      # 6
+                    "한글로"):                                   # 7
+        assert keyword in system, keyword
+
+    # 도구가 없는 환경 보완 문구: 실시간 검색·이미지 생성 불가, 링크를 지어내지 않는다
+    assert "웹 검색" in system and "이미지 생성" in system
+    assert "지어내지 않는다" in system
+    assert "추가 확인이 필요하다" in system
+    assert "PASS" in system            # 패스 규칙은 그대로 남는다
+    assert "{name}" not in system      # 이름 치환 흔적이 남지 않는다
+
+    # 유저 턴에도 지침을 한 줄 상기시킨다
+    assert "자유 토론" in user
+    assert "지침" in user and "모르는 것은 모른다고" in user
+
+
+def test_worker_rollcall_prompt_excludes_answer_guidelines():
+    """소집·출석 답변에는 답변 지침을 넣지 않고 한 문장 출석 규칙만 유지한다."""
+    import ai_worker
+
+    class FakeRelay:
+        NAMES = {"gemini": "제미나이", "web": "대표님"}
+
+        def recent_context(self, agenda_id=None):
+            return [{"name": "대표님", "source": "web", "text": "집합"}]
+
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 0,
+               "participants": ["gemini", "gpt"], "mentioned": []}
+    system, user = ai_worker.build_prompt(
+        FakeRelay(), {"source": "gemini", "topic": "집합", "rollcall": True},
+        meeting)
+    for keyword in ("아부하지 않는다", "팩트체크", "논리적 허점", "장단점",
+                    "웹 검색", "이미지 생성"):
+        assert keyword not in system, keyword
+    assert "출석" in system and "한 문장" in system
+    assert len(system) < 400            # 출석 답변이 길어지지 않는다
+    assert "지침" not in user
+
+
 def test_worker_answers_rollcall_once_then_discusses(session_headers, monkeypatch):
     """워커까지 포함한 전체 흐름: 소집은 1회씩, 이후 안건은 자유 토론."""
     import ai_worker
