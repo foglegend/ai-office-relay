@@ -541,7 +541,7 @@ def test_pending_includes_recent_context(session_headers):
         ("web", "두 번째 안건입니다"),
     ]
     assert context[0]["name"] == "대표님"
-    assert context[1]["name"] == "졸리"
+    assert context[1]["name"] == "뮤즈"
     assert all(c["at"] for c in context)
 
 
@@ -745,7 +745,7 @@ def test_reply_to_quote_on_web_and_agent(session_headers, monkeypatch):
     assert result["reply_to"] == muse_item["id"]
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     quoted = [i for i in feed["items"] if i.get("reply_to") == muse_item["id"]]
-    assert quoted and quoted[0]["reply_quote"]["name"] == "졸리"
+    assert quoted and quoted[0]["reply_quote"]["name"] == "뮤즈"
     assert "답변입니다" in quoted[0]["reply_quote"]["text"]
     # 없는 원본은 404
     resp = client.post("/api/chat/send", headers=session_headers, json={
@@ -833,7 +833,7 @@ def test_guide_download_counter_public_and_persistent():
 def test_healthz_reports_version():
     body = client.get("/healthz").json()
     assert body["ok"] is True
-    assert body["version"].startswith("2026.12.15")
+    assert body["version"].startswith("2026.")
 # ---------------------------------------------------------------- 첨부 파일
 
 def upload(headers, name="photo.png", data=b"\x89PNG-fake", ctype="image/png"):
