@@ -57,6 +57,21 @@ PROVIDER_LABEL = {
     "rok": "xAI",
 }
 
+# 과부하(429·5xx)·모델 폐기(404) 때 한 번 더 시도할 대체 모델.
+FALLBACK_MODEL_ENV = {
+    "gemini": "GEMINI_FALLBACK_MODEL",
+    "gpt": "OPENAI_FALLBACK_MODEL",
+    "claude": "ANTHROPIC_FALLBACK_MODEL",
+    "rok": "XAI_FALLBACK_MODEL",
+}
+DEFAULT_FALLBACK = {
+    "gemini": "gemini-flash-lite-latest",
+    "gpt": "",
+    "claude": "",
+    "rok": "",
+}
+RETRYABLE_STATUS = {404, 429, 500, 502, 503, 504}
+
 MAX_ATTEMPTS = 3            # 같은 항목에 대한 모델 호출 실패 허용 횟수
 STALE_SECONDS = 20 * 60     # 이보다 오래된 pending은 패스로 정리
 ERROR_COOLDOWN = 30.0       # 모델 오류 뒤 그 비서의 다음 시도까지 쉬는 시간
@@ -283,12 +298,7 @@ def _anthropic(model: str, key: str, system: str, user: str) -> str:
     return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
 
 
-def call_model(agent: str, system: str, user: str) -> str:
-    """비서 한 명의 API를 호출해 답변 텍스트를 돌려준다. 실패는 예외로 올린다."""
-    key = api_key(agent)
-    if not key:
-        raise RuntimeError(f"{KEY_ENV[agent]} 없음")
-    model = model_for(agent)
+def _dispatch(agent: str, model: str, key: str, system: str, user: str) -> str:
     if agent == "gemini":
         return _gemini(model, key, system, user)
     if agent == "gpt":
@@ -300,6 +310,31 @@ def call_model(agent: str, system: str, user: str) -> str:
     if agent == "claude":
         return _anthropic(model, key, system, user)
     raise RuntimeError(f"알 수 없는 비서: {agent}")
+
+
+def fallback_for(agent: str) -> str:
+    return _env(FALLBACK_MODEL_ENV[agent], DEFAULT_FALLBACK[agent]) or ""
+
+
+def call_model(agent: str, system: str, user: str) -> str:
+    """비서 한 명의 API를 호출해 답변 텍스트를 돌려준다. 실패는 예외로 올린다.
+
+    과부하·모델 폐기 응답이면 대체 모델로 한 번 더 시도한다.
+    """
+    key = api_key(agent)
+    if not key:
+        raise RuntimeError(f"{KEY_ENV[agent]} 없음")
+    model = model_for(agent)
+    try:
+        return _dispatch(agent, model, key, system, user)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        alt = fallback_for(agent)
+        if alt and alt != model and status in RETRYABLE_STATUS:
+            print(f"[ai-worker] {agent} {model} → HTTP {status}, "
+                  f"대체 모델 {alt}로 재시도")
+            return _dispatch(agent, alt, key, system, user)
+        raise
 
 
 # ---------------------------------------------------------------- 워커
