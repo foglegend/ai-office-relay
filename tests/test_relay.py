@@ -1952,6 +1952,154 @@ def test_worker_claude_api_error_is_exempt_from_pass_block(session_headers, monk
     assert len(calls) == ai_worker.MAX_ATTEMPTS  # 재요청 프롬프트 없이 시도 횟수만큼
 
 
+# ---------------------------------------------------------------- 말투(존댓말)
+
+def _tone_relay():
+    class FakeRelay:
+        NAMES = {"claude": "클로드", "gpt": "챗지피티", "gemini": "제미나이",
+                 "rok": "그록", "web": "대표님"}
+
+        def recent_context(self, agenda_id=None):
+            return [{"name": "대표님", "source": "web", "text": "김포 숙소 비교해줘"}]
+
+    return FakeRelay()
+
+
+def test_worker_claude_and_gpt_use_polite_korean_to_ceo():
+    """클로드·챗지피티는 회의·1:1·출석 답변 모두에서 대표님께 존댓말(해요체)을 쓰도록 못 박는다."""
+    import ai_worker
+
+    relay = _tone_relay()
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 6,
+               "participants": ["claude", "gpt", "gemini", "rok"], "mentioned": []}
+    for agent in ("claude", "gpt"):
+        #① 회의 발언
+        item = {"source": agent, "topic": "김포 숙소 비교", "turn_index": 7,
+                "rollcall": False}
+        system, user = ai_worker.build_prompt(relay, item, meeting)
+        for text in (system, user):
+            assert "존댓말(해요체)" in text
+            assert "반말" in text
+        assert "대표님께 말할 때는 반드시 존댓말(해요체)" in system
+        assert "답변 전체를 존댓말(해요체)로 쓴다" in system
+        assert "한국어 반말 대화체" not in system      # 반말 지침이 남아 있으면 안 된다
+        assert "[존댓말]" in user
+
+        #② 1:1 단독 요청(회의 없이 그 비서에게만 온 항목)
+        solo = {"source": agent, "message": "김포 숙소 후보 정리해줘", "rollcall": False}
+        solo_system, solo_user = ai_worker.build_prompt(
+            relay, solo, {"mode": "free", "meeting_turns": 0, "speech_count": 0,
+                          "participants": [agent], "mentioned": []})
+        assert "존댓말(해요체)" in solo_system and "반말" in solo_system
+        assert "[존댓말]" in solo_user
+        assert "한국어 반말" not in solo_system
+
+        #③ 소집·출석 답변
+        rs, ru = ai_worker.build_prompt(
+            relay, {"source": agent, "topic": "집합", "rollcall": True}, meeting)
+        assert "대표님께 존댓말(해요체), 정확히 한 문장" in rs
+        assert "반말은 쓰지 않는다" in rs
+        assert "한국어 반말, 정확히 한 문장" not in rs
+        assert "[존댓말]" in ru
+
+
+def test_worker_gemini_and_rok_keep_banmal():
+    """제미나이·그록은 종전대로 반말 — 존댓말 지침이 섞이지 않는다."""
+    import ai_worker
+
+    relay = _tone_relay()
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 6,
+               "participants": ["gemini", "rok", "claude", "gpt"], "mentioned": []}
+    for agent in ("gemini", "rok"):
+        item = {"source": agent, "topic": "김포 숙소 비교", "turn_index": 7,
+                "rollcall": False}
+        system, user = ai_worker.build_prompt(relay, item, meeting)
+        assert "한국어 반말 대화체" in system
+        assert "존댓말" not in system and "존댓말" not in user
+        assert "[존댓말]" not in user
+
+        rs, ru = ai_worker.build_prompt(
+            relay, {"source": agent, "topic": "집합", "rollcall": True}, meeting)
+        assert "- 한국어 반말, 정확히 한 문장, 30자 안팎." in rs
+        assert "존댓말" not in rs and "존댓말" not in ru
+
+    # 제미나이·그록이 쓰는 공용 프롬프트는 종전 그대로다
+    assert ai_worker.SYSTEM_PROMPT == (
+        ai_worker.SYSTEM_HEAD + ai_worker.ANSWER_GUIDELINES
+        + ai_worker.PARTICIPATION_GUIDE + ai_worker.OUTPUT_RULE)
+    assert "한국어 반말 대화체" in ai_worker.SYSTEM_PROMPT
+    assert "존댓말" not in ai_worker.SYSTEM_PROMPT
+
+
+def test_worker_polite_tone_survives_claude_retries_and_fallback():
+    """클로드 재요청·강제 발언 프롬프트에도 존댓말이 따라가고, 대체 문장도 존댓말이다."""
+    import ai_worker
+
+    for note in (ai_worker.CLAUDE_PASS_RETRY_NOTE, ai_worker.CLAUDE_FORCE_RETRY_NOTE):
+        assert "존댓말" in note
+    assert "존댓말" in ai_worker.POLITE_RETRY_REMINDER
+    # 재요청까지 모두 PASS면 이 문장이 그대로 대표님께 올라간다 → 반말이면 안 된다
+    assert ai_worker.CLAUDE_FALLBACK_REPLY.endswith("막아야 해요.")
+    assert "야 해." not in ai_worker.CLAUDE_FALLBACK_REPLY
+    assert "확인되지 않았어." not in ai_worker.CLAUDE_FALLBACK_REPLY
+
+
+def test_worker_claude_forced_retry_prompts_keep_polite_tone(session_headers, monkeypatch):
+    """실제 재요청 호출에 존댓말 지침이 실려 나가는지(클로드)."""
+    import ai_worker
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append(user)
+        if "[강제 발언]" in user:
+            return "주말 오후엔 대기가 길어요. 입장권 시간 지정을 미리 해 두시는 게 안전해요."
+        return "PASS"
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    result = send(session_headers, message="롯데월드 주말 방문 계획", participants=["claude"])
+    for item in main.store.state["items"]:
+        if item["source"] == "claude":
+            item["turn_index"] = 9
+    main.store.state["meetings"][result["meeting_id"]]["speech_count"] = 8
+    worker._tick()
+
+    assert len(calls) == 3
+    for text in calls:
+        assert "존댓말" in text
+
+
+def test_worker_gpt_pass_retry_keeps_polite_tone(session_headers, monkeypatch):
+    """챗지피티가 PASS를 내 다시 물을 때도 존댓말 지침이 붙는다."""
+    import ai_worker
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append((system, user))
+        if len(calls) == 1:
+            return "PASS"
+        return "2박 7만 원대 후보부터 비교해 보시는 게 좋겠습니다."
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    send(session_headers, message="김포 숙소 후보 비교", participants=["gpt"])
+    # 회의 초반(첫 3턴)이라 PASS가 막힌다 → 1회 재요청
+    worker._tick()
+
+    items = [i for i in main.store.state["items"] if i["source"] == "gpt"]
+    assert items[0]["status"] == "done"
+    assert items[0]["passed"] is False
+    assert len(calls) == 2
+    assert "존댓말(해요체)" in calls[0][0] and "[존댓말]" in calls[0][1]
+    assert "존댓말" in calls[1][1]          # 재요청 문구에도 존댓말 재강조
+
+
 # ---------------------------------------------------------------- 이미지(Vision)
 
 def test_worker_prepare_vision_image_resizes_large_photo():

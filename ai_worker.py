@@ -292,12 +292,43 @@ NO_PASS_RETRY_NOTE = (
 # 회의 초반으로 보는 턴 수(순서제 turn_index·자유 토론 speech_count 기준).
 EARLY_TURN_LIMIT = 3
 
-SYSTEM_HEAD = (
+# 대표님이 정한 말투 정책(2026-12-17): 클로드·챗지피티는 대표님께 존댓말(해요체),
+# 제미나이·그록은 종전대로 반말. 말투 줄만 바꿔 같은 머리를 쓴다.
+POLITE_AGENTS = ("claude", "gpt")
+
+# 대표님께 존댓말을 요구하는 지침(해당 비서의 시스템·유저 프롬프트에만 들어간다).
+POLITE_SPEECH_GUIDE = (
+    "- 대표님께 말할 때는 반드시 존댓말(해요체)을 쓴다. 대표님에게 반말은 금지다"
+    "('~해', '~야', '~할게' 같은 반말 어미 금지).\n"
+    "- 방에 다른 비서들이 있어도 대표님이 답변을 읽으므로, 답변 전체를 존댓말(해요체)로 쓴다. "
+    "비서들끼리 주고받는 말도 반말로 바꾸지 않는다.\n"
+)
+
+# 챗지피티·클로드 유저 프롬프트 끝에 붙이는 존댓말 못 박기(제미나이·그록에는 붙지 않는다).
+POLITE_USER_LINE = (
+    "\n[존댓말] 대표님께 보고·발언할 때는 반드시 존댓말(해요체)로 쓴다. "
+    "'~해', '~야', '~할게', '~거든' 같은 반말 어미를 쓰지 않는다. "
+    "비서들끼리 주고받는 말도 대표님이 읽으므로 답변 전체를 존댓말로 쓴다."
+)
+
+# 재요청·강제 발언 프롬프트 뒤에 붙이는 존댓말 재강조(해당 비서만).
+POLITE_RETRY_REMINDER = (
+    "\n대표님께는 반드시 존댓말(해요체)로 답해라. 반말은 쓰지 마라."
+)
+
+SYSTEM_HEAD_LEAD = (
     "너는 'AI 비서실' 단체 대화방의 비서 '{name}'이다. 같은 방에는 대표님(라쏘)과 "
     "다른 AI 비서들(피클·뮤즈·제미나이·클로드·챗지피티·그록 등)이 함께 있다.\n"
     "말투와 형식:\n"
+)
+
+# 제미나이·그록용 말투 줄(종전 그대로).
+TONE_BANMAL_LINE = (
     "- 한국어 반말 대화체. 핵심부터 1~4문장, 방 상한 600자를 넘기지 않는다. "
     "인사·자기소개·이름 반복은 하지 않는다.\n"
+)
+
+SYSTEM_HEAD_TAIL = (
     "- 바로 앞 비서의 말을 구체적으로 받아서 보태거나 반박한다. 이미 나온 말을 반복하지 않는다.\n"
     "- 말 끝에 지금 바로 할 수 있는 다음 행동 하나나 결론 후보를 한 줄 붙인다.\n"
     "- 다른 비서를 부를 때는 @이름 형태로 쓴다(예: @피클, @클로드, @제미나이).\n"
@@ -307,6 +338,9 @@ SYSTEM_HEAD = (
     "- 비밀번호·API 키·주민번호 같은 비밀값과 개인정보를 말하지 않는다.\n"
     "- 지어낸 사실, 확인하지 않은 가격·일정을 사실처럼 말하지 않는다. 모르면 모른다고 한다.\n"
 )
+
+SYSTEM_HEAD = SYSTEM_HEAD_LEAD + TONE_BANMAL_LINE + SYSTEM_HEAD_TAIL
+SYSTEM_HEAD_POLITE = SYSTEM_HEAD_LEAD + POLITE_SPEECH_GUIDE + SYSTEM_HEAD_TAIL
 
 OUTPUT_RULE = (
     "출력:\n"
@@ -321,6 +355,9 @@ OUTPUT_RULE = (
 )
 
 SYSTEM_PROMPT = SYSTEM_HEAD + ANSWER_GUIDELINES + PARTICIPATION_GUIDE + OUTPUT_RULE
+# 챗지피티 전용: 같은 지침에 대표님 존댓말 말투만 바꿔 넣는다(제미나이·그록은 SYSTEM_PROMPT).
+SYSTEM_PROMPT_POLITE = (SYSTEM_HEAD_POLITE + ANSWER_GUIDELINES
+                        + PARTICIPATION_GUIDE + OUTPUT_RULE)
 
 # 클로드 전용 역할(시스템 프롬프트). 회의에서 리스크·놓친 조건·반론을 전담하고,
 # PASS 안내 자체를 빼고 매 턴 1~3문장 의견을 내도록 못 박는다.
@@ -343,7 +380,8 @@ CLAUDE_OUTPUT_RULE = (
     "- 보탤 것이 없어 보여도 가장 큰 리스크 하나와 확인 방법은 반드시 말한다."
 )
 
-CLAUDE_SYSTEM_PROMPT = SYSTEM_HEAD + ANSWER_GUIDELINES + CLAUDE_ROLE_GUIDE + CLAUDE_OUTPUT_RULE
+CLAUDE_SYSTEM_PROMPT = (SYSTEM_HEAD_POLITE + ANSWER_GUIDELINES
+                        + CLAUDE_ROLE_GUIDE + CLAUDE_OUTPUT_RULE)
 
 CLAUDE_NO_PASS_LINE = (
     "\n[패스 금지] 클로드는 PASS를 출력하지 않는다. 맹점·빠진 변수"
@@ -370,17 +408,19 @@ CLAUDE_PASS_RETRY_NOTE = (
     "지금 대화에서 가장 먼저 깨질 조건, 빠진 변수(날짜·나이·휴무·추가 비용·이동 동선), "
     "최악의 경우(운휴·매진·대기) 중 하나를 골라 1~3문장으로 바로 말해라. "
     "'PASS'라는 말만 쓰면 안 된다."
+    + POLITE_RETRY_REMINDER
 )
 # 그래도 PASS면 더 구체적인 반론 프롬프트로 마지막 강제 재요청.
 CLAUDE_FORCE_RETRY_NOTE = (
     "\n\n[강제 발언] PASS는 금지다. 아래 셋 중 하나를 골라 첫 문장을 바로 써라: "
     "① 이 안의 가장 큰 맹점, ② 빠진 변수와 확인 방법, ③ 최악의 경우(운휴·매진·대기)와 대비. "
     "두 문장 이상으로 쓰고, 확인 못 한 수치는 '확인 필요'로 표시해라."
+    + POLITE_RETRY_REMINDER
 )
 # 재요청까지 모두 PASS·빈 값이면 passed=True로 넘기지 않고 남기는 최소 리스크 점검 문장.
 CLAUDE_FALLBACK_REPLY = (
     "리스크 점검: 이 안은 최악의 경우(운휴·매진·대기)와 빠진 조건(날짜·추가 비용·이동 동선)이 "
-    "아직 확인되지 않았어. 진행 전에 확인 필요 항목으로 남기고 하나씩 막아야 해."
+    "아직 확인되지 않았어요. 진행 전에 확인 필요 항목으로 남기고 하나씩 막아야 해요."
 )
 
 USER_TEMPLATE = (
@@ -398,16 +438,28 @@ USER_TEMPLATE = (
 )
 
 # 소집·출석 확인 전용 프롬프트. 토론을 이어가지 않고 출석만 한 줄로 답한다.
-ROLLCALL_SYSTEM_PROMPT = (
+ROLLCALL_HEAD = (
     "너는 'AI 비서실' 단체 대화방의 비서 '{name}'이다. 지금 대표님이 비서들을 소집했다.\n"
     "이번 답은 출석 확인 뿐이다:\n"
+)
+ROLLCALL_RULES_BANMAL = (
     "- 한국어 반말, 정확히 한 문장, 30자 안팎.\n"
     "- 인사·자기소개·담당 업무 설명·의견·질문·결론 후보는 쓰지 않는다.\n"
     "- 다른 비서 이름을 부르거나 토론을 이어가지 않는다.\n"
     "- 실제로 하지 않은 일을 했다고 말하지 않는다.\n"
     "예: '출석했습니다, 안건 주시면 바로 시작할게요.'\n"
-    "출력: 출석 확인 한 문장만."
 )
+# 클로드·챗지피티용 출석 프롬프트: 같은 규칙에 대표님 존댓말만 바꾼다.
+ROLLCALL_RULES_POLITE = (
+    "- 대표님께 존댓말(해요체), 정확히 한 문장, 30자 안팎. 반말은 쓰지 않는다.\n"
+    "- 인사·자기소개·담당 업무 설명·의견·질문·결론 후보는 쓰지 않는다.\n"
+    "- 다른 비서 이름을 부르거나 토론을 이어가지 않는다.\n"
+    "- 실제로 하지 않은 일을 했다고 말하지 않는다.\n"
+    "예: '출석했습니다. 안건 주시면 바로 시작하겠습니다.'\n"
+)
+ROLLCALL_OUTPUT_LINE = "출력: 출석 확인 한 문장만."
+ROLLCALL_SYSTEM_PROMPT = ROLLCALL_HEAD + ROLLCALL_RULES_BANMAL + ROLLCALL_OUTPUT_LINE
+ROLLCALL_SYSTEM_PROMPT_POLITE = ROLLCALL_HEAD + ROLLCALL_RULES_POLITE + ROLLCALL_OUTPUT_LINE
 
 ROLLCALL_USER_TEMPLATE = (
     "[소집 확인] 방 주제: {topic}\n"
@@ -484,10 +536,15 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
     dialog = "\n".join(lines) if lines else "(아직 대화 없음)"
 
     mentioned = _is_mentioned(agent, item, meeting)
+    polite = agent in POLITE_AGENTS
     if rollcall:
-        system = ROLLCALL_SYSTEM_PROMPT.format(name=name)
+        rollcall_prompt = (ROLLCALL_SYSTEM_PROMPT_POLITE if polite
+                           else ROLLCALL_SYSTEM_PROMPT)
+        system = rollcall_prompt.format(name=name)
         user = ROLLCALL_USER_TEMPLATE.format(
             topic=topic or "(주제 없음)", dialog=dialog, name=name)
+        if polite:
+            user += POLITE_USER_LINE
         return system, user
     if mentioned:
         mention_line = " 대표님이 너를 지목했다. 먼저 답해라."
@@ -503,6 +560,8 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
             topic=topic or "(주제 없음)", mode_line=mode_line, dialog=dialog,
             name=name, mention_line=mention_line,
             participation_line=CLAUDE_NO_PASS_LINE)
+        if polite:
+            user += POLITE_USER_LINE
         system = CLAUDE_SYSTEM_PROMPT.format(name=name)
         return system, user
 
@@ -515,7 +574,10 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
     user = USER_TEMPLATE.format(topic=topic or "(주제 없음)", mode_line=mode_line,
                                 dialog=dialog, name=name, mention_line=mention_line,
                                 participation_line=participation_line)
-    system = SYSTEM_PROMPT.format(name=name)
+    if polite:
+        # 챗지피티: 시스템 지침에 더해 유저 프롬프트 끝에도 존댓말을 못 박는다.
+        user += POLITE_USER_LINE
+    system = (SYSTEM_PROMPT_POLITE if polite else SYSTEM_PROMPT).format(name=name)
     return system, user
 
 
@@ -1027,7 +1089,9 @@ class AiWorker:
         클로드가 확인 불가만 이유로 침묵하는 턴을 줄인다. 다시 PASS면 빈 문자열.
         """
         try:
-            raw = call_model(agent, system, user + note, images)
+            retry_user = (user + note + POLITE_RETRY_REMINDER
+                          if agent in POLITE_AGENTS else user + note)
+            raw = call_model(agent, system, retry_user, images)
         except Exception as exc:
             print(f"[ai-worker] {agent} 패스 재요청 실패: {_http_error_detail(exc)[:200]}")
             return ""
@@ -1079,6 +1143,8 @@ class AiWorker:
                      "사진 속 내용을 직접 보고 답에 반영해라. 사진에서 확인되지 않은 "
                      "내용은 지어내지 마라.\n"
                      f"{VISION_TYPE_GUIDE}")
+            if agent in POLITE_AGENTS:
+                user += "\n" + POLITE_RETRY_REMINDER.strip()
         try:
             raw = call_model(agent, system, user, images)
         except Exception as exc:
