@@ -220,6 +220,41 @@ ANSWER_GUIDELINES = (
     "- 모르면 '모르겠다', '추가 확인이 필요하다'고 분명히 말하고, 추측과 확인된 사실을 구분해 표시한다.\n"
 )
 
+# 클로드처럼 '실시간 검색이 안 된다'는 이유로 침묵(PASS)하는 성향을 줄이기 위한 참여 지침.
+# 확인이 안 되는 수치는 '확인 필요'로 열어 두고, 대신 빠진 조건·숨은 리스크·실행 대안·
+# 다른 비서 의견의 맹점을 짚어 의견을 보태게 한다. 중괄호를 쓰지 않는다(SYSTEM_PROMPT.format 대상).
+PARTICIPATION_GUIDE = (
+    "패스 최소화(적극 참여):\n"
+    "- 실시간 검색·시세·재고·시간표를 확인할 도구가 없다는 이유만으로 PASS하지 않는다. "
+    "확인하지 못했다는 사실은 '확인 필요'로 한 줄 밝히고, 아래 중 최소 1가지를 반드시 보태 "
+    "1~3문장으로 발언한다: 빠진 조건, 숨은 리스크, 실행 대안(누가·언제·무엇으로 확인할지), "
+    "다른 비서 의견의 맹점이나 비교 기준.\n"
+    "- 대표님이 @로 지목했거나 질문에서 이름을 언급했으면 그 턴에는 PASS하지 않는다. "
+    "회의 첫 3턴(초반)에도 PASS하지 않고 쟁점·확인 항목을 최소 하나 제시한다.\n"
+    "- PASS는 직전 발언과 결론·근거가 완전히 같아 같은 말을 되풀이하는 경우에만 예외적으로 쓴다. "
+    "'모르겠다'·'확인 불가'·'정보 없음'은 PASS 사유가 아니다.\n"
+)
+
+# 지목·회의 초반에는 프롬프트 끝에 이 줄을 붙여 패스 금지를 못 박는다.
+NO_PASS_MENTION_LINE = (
+    "\n[패스 금지] 대표님이 너를 지목했다. 이번 턴에는 PASS하지 말고, 확인하지 못한 항목은 "
+    "'확인 필요'로 두고 빠진 조건·숨은 리스크·실행 대안·다른 비서 의견의 맹점 중 "
+    "최소 1가지를 넣어 답해라."
+)
+NO_PASS_EARLY_LINE = (
+    "\n[패스 금지] 회의 초반이다. PASS하지 말고 전제·쟁점·확인 필요 항목 중 "
+    "최소 1가지를 보태라."
+)
+# 모델이 그래도 PASS를 냈을 때 한 번만 다시 묻는 문구(재호출은 1회로 제한).
+NO_PASS_RETRY_NOTE = (
+    "\n\n[재요청] 방금 답이 PASS였다. 이 턴은 PASS가 허용되지 않는다(지목받았거나 회의 초반). "
+    "확인하지 못한 수치·일정은 '확인 필요'로 남기고, 빠진 조건·숨은 리스크·실행 대안·"
+    "다른 비서 의견의 맹점 중 최소 1가지를 넣어 1~3문장으로 반드시 발언해라. PASS만 출력하면 안 된다."
+)
+
+# 회의 초반으로 보는 턴 수(순서제 turn_index·자유 토론 speech_count 기준).
+EARLY_TURN_LIMIT = 3
+
 SYSTEM_PROMPT = (
     "너는 'AI 비서실' 단체 대화방의 비서 '{name}'이다. 같은 방에는 대표님(라쏘)과 "
     "다른 AI 비서들(피클·뮤즈·제미나이·클로드·챗지피티·그록 등)이 함께 있다.\n"
@@ -234,13 +269,16 @@ SYSTEM_PROMPT = (
     "진행된다고 말하지 않는다.\n"
     "- 비밀번호·API 키·주민번호 같은 비밀값과 개인정보를 말하지 않는다.\n"
     "- 지어낸 사실, 확인하지 않은 가격·일정을 사실처럼 말하지 않는다. 모르면 모른다고 한다.\n"
-    + ANSWER_GUIDELINES +
+    + ANSWER_GUIDELINES
+    + PARTICIPATION_GUIDE +
     "출력:\n"
-    "- 기본은 반드시 발언하는 것이다. PASS는 앞선 발언과 내용이 완전히 겹칠 때만 쓴다.\n"
+    "- 기본은 반드시 발언하는 것이다. PASS는 앞선 발언과 결론·근거가 완전히 같아 "
+    "되풀이밖에 할 말이 없을 때만 예외적으로 쓴다.\n"
     "- 아직 안 나온 논리적 허점·전제 점검·장단점·리스크·확인 필요 사항 중 1가지라도 보탤 수 "
     "있으면 PASS하지 말고 핵심 1~3문장으로 반드시 답한다.\n"
     "- 모르는 사실이라도 '모르겠다'·'추가 확인이 필요하다'고 밝히고 확인이 필요한 항목을 "
     "제시하면 되며, 그 이유만으로 턴 전체를 PASS하지 않는다.\n"
+    "- 대표님이 지목했거나 회의 초반(첫 3턴)이면 PASS는 금지다.\n"
     "- 앞선 발언과 완전히 겹쳐 보탤 것이 정말 없을 때만 다른 말 없이 정확히 PASS 만 출력한다."
 )
 
@@ -250,9 +288,12 @@ USER_TEMPLATE = (
     "[최근 대화]\n{dialog}\n\n"
     "[지금 네 차례] 위 대화를 읽고 '{name}'로서 발언해라.{mention_line}\n"
     "[지침] 아부 없이 팩트체크·근거·비교·수치로 답하고, 모르는 것은 모른다고 말하며, "
-    "외국어는 한글로 옮긴다. PASS는 앞선 발언과 내용이 완전히 겹칠 때만 쓰고, 아직 안 나온 "
+    "외국어는 한글로 옮긴다. PASS는 앞선 발언과 결론·근거가 완전히 같을 때만 쓰고, 아직 안 나온 "
     "논리적 허점·전제 점검·장단점·리스크·확인 필요 사항 중 1가지라도 보탤 수 있으면 "
-    "PASS하지 말고 핵심 1~3문장으로 반드시 답한다(모른다는 이유만으로 PASS하지 않는다)."
+    "PASS하지 말고 핵심 1~3문장으로 반드시 답한다(모른다는 이유만으로 PASS하지 않는다). "
+    "검색 도구가 없어 확인 못 한 수치·일정은 '확인 필요'로 두고, 빠진 조건·숨은 리스크·"
+    "실행 대안·다른 비서 의견의 맹점 중 최소 1가지를 보태 발언한다."
+    "{participation_line}"
 )
 
 # 소집·출석 확인 전용 프롬프트. 토론을 이어가지 않고 출석만 한 줄로 답한다.
@@ -274,6 +315,30 @@ ROLLCALL_USER_TEMPLATE = (
 )
 
 ROLLCALL_MAX_REPLY_CHARS = 120
+
+
+def _is_mentioned(agent: str, item: dict, meeting: dict) -> bool:
+    """대표님이 이 비서를 @로 지목했거나 질문에서 이름을 언급했는지."""
+    return (agent in (item.get("mentioned") or [])
+            or agent in (meeting.get("mentioned") or []))
+
+
+def _is_early_turn(item: dict, meeting: dict) -> bool:
+    """회의 초반(첫 EARLY_TURN_LIMIT턴)인지. 순서제는 turn_index, 자유 토론은 speech_count."""
+    turn = item.get("turn_index")
+    if isinstance(turn, int) and turn > 0:
+        return turn <= EARLY_TURN_LIMIT
+    try:
+        return int(meeting.get("speech_count") or 0) < EARLY_TURN_LIMIT
+    except (TypeError, ValueError):
+        return False
+
+
+def pass_is_blocked(agent: str, item: dict, meeting: dict) -> bool:
+    """이 턴에 PASS가 사실상 금지되는지(지목받음·회의 초반). 소집 출석 답변은 해당 없음."""
+    if item.get("rollcall"):
+        return False
+    return _is_mentioned(agent, item, meeting) or _is_early_turn(item, meeting)
 
 
 def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
@@ -306,8 +371,7 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
         lines.append(f"{who}: {text}")
     dialog = "\n".join(lines) if lines else "(아직 대화 없음)"
 
-    mentioned = (agent in (item.get("mentioned") or [])
-                 or agent in (meeting.get("mentioned") or []))
+    mentioned = _is_mentioned(agent, item, meeting)
     if rollcall:
         system = ROLLCALL_SYSTEM_PROMPT.format(name=name)
         user = ROLLCALL_USER_TEMPLATE.format(
@@ -321,8 +385,15 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
     else:
         mention_line = ""
 
+    participation_line = ""
+    if mentioned:
+        participation_line = NO_PASS_MENTION_LINE
+    elif _is_early_turn(item, meeting):
+        participation_line = NO_PASS_EARLY_LINE
+
     user = USER_TEMPLATE.format(topic=topic or "(주제 없음)", mode_line=mode_line,
-                                dialog=dialog, name=name, mention_line=mention_line)
+                                dialog=dialog, name=name, mention_line=mention_line,
+                                participation_line=participation_line)
     system = SYSTEM_PROMPT.format(name=name)
     return system, user
 
@@ -796,6 +867,24 @@ class AiWorker:
             return False
 
     # -- 한 항목 처리 ---------------------------------------------------
+    def _retry_once_without_pass(self, agent: str, system: str, user: str,
+                                 images: Optional[list[dict]] = None) -> str:
+        """지목·회의 초반인데 모델이 PASS를 냈을 때, 패스 금지를 못 박아 딱 한 번 다시 묻는다.
+
+        실시간 검색 도구가 없어도 빠진 조건·리스크·대안을 짚으라고 다시 요구해,
+        클로드가 확인 불가만 이유로 침묵하는 턴을 줄인다. 다시 PASS면 빈 문자열.
+        """
+        try:
+            raw = call_model(agent, system, user + NO_PASS_RETRY_NOTE, images)
+        except Exception as exc:
+            print(f"[ai-worker] {agent} 패스 재요청 실패: {_http_error_detail(exc)[:200]}")
+            return ""
+        _bump(agent, calls=1)
+        text = _clean(raw, agent, self.relay.NAMES.get(agent, agent), MAX_REPLY_CHARS)
+        if not text or text.strip(".!,?。 ").upper() == "PASS":
+            return ""
+        return text
+
     def _speak(self, agent: str, item: dict, meeting: dict) -> None:
         key = (item["id"], agent)
         if not api_key(agent):
@@ -829,6 +918,11 @@ class AiWorker:
                       ROLLCALL_MAX_REPLY_CHARS if item.get("rollcall")
                       else MAX_REPLY_CHARS)
         is_pass = not text or text.strip(".!,。 ") .upper() == "PASS"
+        if is_pass and pass_is_blocked(agent, item, meeting):
+            # 지목·초반 턴에서는 패스를 그대로 넘기지 않고 한 번 더 발언을 요구한다.
+            retry_text = self._retry_once_without_pass(agent, system, user, images)
+            if retry_text:
+                text, is_pass = retry_text, False
         if is_pass:
             text = ""
         if self._finish(item, reply=text, passed=is_pass):
