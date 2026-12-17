@@ -900,7 +900,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.17-participation"
+APP_VERSION = "2026.12.17-claude-role"
 
 
 @app.get("/healthz")

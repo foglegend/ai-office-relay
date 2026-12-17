@@ -255,7 +255,7 @@ NO_PASS_RETRY_NOTE = (
 # 회의 초반으로 보는 턴 수(순서제 turn_index·자유 토론 speech_count 기준).
 EARLY_TURN_LIMIT = 3
 
-SYSTEM_PROMPT = (
+SYSTEM_HEAD = (
     "너는 'AI 비서실' 단체 대화방의 비서 '{name}'이다. 같은 방에는 대표님(라쏘)과 "
     "다른 AI 비서들(피클·뮤즈·제미나이·클로드·챗지피티·그록 등)이 함께 있다.\n"
     "말투와 형식:\n"
@@ -269,8 +269,9 @@ SYSTEM_PROMPT = (
     "진행된다고 말하지 않는다.\n"
     "- 비밀번호·API 키·주민번호 같은 비밀값과 개인정보를 말하지 않는다.\n"
     "- 지어낸 사실, 확인하지 않은 가격·일정을 사실처럼 말하지 않는다. 모르면 모른다고 한다.\n"
-    + ANSWER_GUIDELINES
-    + PARTICIPATION_GUIDE +
+)
+
+OUTPUT_RULE = (
     "출력:\n"
     "- 기본은 반드시 발언하는 것이다. PASS는 앞선 발언과 결론·근거가 완전히 같아 "
     "되풀이밖에 할 말이 없을 때만 예외적으로 쓴다.\n"
@@ -280,6 +281,69 @@ SYSTEM_PROMPT = (
     "제시하면 되며, 그 이유만으로 턴 전체를 PASS하지 않는다.\n"
     "- 대표님이 지목했거나 회의 초반(첫 3턴)이면 PASS는 금지다.\n"
     "- 앞선 발언과 완전히 겹쳐 보탤 것이 정말 없을 때만 다른 말 없이 정확히 PASS 만 출력한다."
+)
+
+SYSTEM_PROMPT = SYSTEM_HEAD + ANSWER_GUIDELINES + PARTICIPATION_GUIDE + OUTPUT_RULE
+
+# 클로드 전용 역할(시스템 프롬프트). 회의에서 리스크·놓친 조건·반론을 전담하고,
+# PASS 안내 자체를 빼고 매 턴 1~3문장 의견을 내도록 못 박는다.
+# 중괄호를 쓰지 않는다(SYSTEM_PROMPT·CLAUDE_SYSTEM_PROMPT.format 대상).
+CLAUDE_ROLE_GUIDE = (
+    "클로드 전담 역할 — 리스크·놓친 조건·반론:\n"
+    "너는 회의의 리스크·놓친 조건·반론 전담 비서다. 다른 비서들이 낸 안의 맹점, 빠진 변수"
+    "(날짜·나이·휴무·추가 비용·이동 동선 등), 최악의 경우(운휴·매진·대기)를 짚어 1~3문장으로 보태라.\n"
+    "- 새 안을 처음부터 다시 짜지 말고, 이미 나온 안이 깨질 조건과 맹점을 먼저 점검한다.\n"
+    "- 맹점이 없어 보여도 남은 확인 항목이나 대비책 하나는 반드시 짚는다.\n"
+    "- 확인하지 못한 수치·일정은 '확인 필요'로 밝히고, 확인된 것처럼 말하지 않는다.\n"
+    "- 다른 비서가 이미 말한 내용을 되풀이하지 말고, 아직 안 나온 리스크나 빠진 조건을 하나 보탠다.\n"
+)
+
+CLAUDE_OUTPUT_RULE = (
+    "출력(클로드 전용):\n"
+    "- 절대 PASS만 출력하지 마라. PASS는 출력 금지다.\n"
+    "- 매 턴 예외 없이 1~3문장으로 의견을 낸다: 맹점·빠진 변수·최악의 경우(운휴·매진·대기)·반론 중 최소 하나.\n"
+    "- 답 전체는 1~3문장을 넘기지 않는다(마지막 다음 행동 한 줄 포함). 항목 나열은 최대 2개까지만 한다.\n"
+    "- 보탤 것이 없어 보여도 가장 큰 리스크 하나와 확인 방법은 반드시 말한다."
+)
+
+CLAUDE_SYSTEM_PROMPT = SYSTEM_HEAD + ANSWER_GUIDELINES + CLAUDE_ROLE_GUIDE + CLAUDE_OUTPUT_RULE
+
+CLAUDE_NO_PASS_LINE = (
+    "\n[패스 금지] 클로드는 PASS를 출력하지 않는다. 맹점·빠진 변수"
+    "(날짜·나이·휴무·추가 비용·이동 동선)·최악의 경우(운휴·매진·대기) 중 최소 하나를 짚어 "
+    "1~3문장으로 반드시 발언해라. PASS만 출력하면 안 된다."
+)
+
+CLAUDE_USER_TEMPLATE = (
+    "[회의 주제] {topic}\n"
+    "{mode_line}\n"
+    "[최근 대화]\n{dialog}\n\n"
+    "[지금 네 차례] 위 대화를 읽고 '{name}'로서 발언해라.{mention_line}\n"
+    "[지침] 아부 없이 팩트체크·근거·비교·수치로 답하고, 모르는 것은 모른다고 말하며, "
+    "외국어는 한글로 옮긴다. 너는 회의의 리스크·놓친 조건·반론 전담 비서다. 다른 비서들이 낸 안의 "
+    "맹점, 빠진 변수(날짜·나이·휴무·추가 비용·이동 동선 등), 최악의 경우(운휴·매진·대기)를 짚어 "
+    "1~3문장으로 보태라. 절대 PASS만 출력하지 마라. PASS라는 말만으로 답하지 말고 매 턴 "
+    "1~3문장(다음 행동 한 줄 포함)으로 짧게 의견을 내라."
+    "{participation_line}"
+)
+
+# 클로드가 PASS만 냈을 때 한 번 더 묻는 문구(리트라이 1차).
+CLAUDE_PASS_RETRY_NOTE = (
+    "\n\n[재요청] 방금 답이 PASS였다. 클로드는 PASS를 출력할 수 없다. "
+    "지금 대화에서 가장 먼저 깨질 조건, 빠진 변수(날짜·나이·휴무·추가 비용·이동 동선), "
+    "최악의 경우(운휴·매진·대기) 중 하나를 골라 1~3문장으로 바로 말해라. "
+    "'PASS'라는 말만 쓰면 안 된다."
+)
+# 그래도 PASS면 더 구체적인 반론 프롬프트로 마지막 강제 재요청.
+CLAUDE_FORCE_RETRY_NOTE = (
+    "\n\n[강제 발언] PASS는 금지다. 아래 셋 중 하나를 골라 첫 문장을 바로 써라: "
+    "① 이 안의 가장 큰 맹점, ② 빠진 변수와 확인 방법, ③ 최악의 경우(운휴·매진·대기)와 대비. "
+    "두 문장 이상으로 쓰고, 확인 못 한 수치는 '확인 필요'로 표시해라."
+)
+# 재요청까지 모두 PASS·빈 값이면 passed=True로 넘기지 않고 남기는 최소 리스크 점검 문장.
+CLAUDE_FALLBACK_REPLY = (
+    "리스크 점검: 이 안은 최악의 경우(운휴·매진·대기)와 빠진 조건(날짜·추가 비용·이동 동선)이 "
+    "아직 확인되지 않았어. 진행 전에 확인 필요 항목으로 남기고 하나씩 막아야 해."
 )
 
 USER_TEMPLATE = (
@@ -335,10 +399,21 @@ def _is_early_turn(item: dict, meeting: dict) -> bool:
 
 
 def pass_is_blocked(agent: str, item: dict, meeting: dict) -> bool:
-    """이 턴에 PASS가 사실상 금지되는지(지목받음·회의 초반). 소집 출석 답변은 해당 없음."""
+    """이 턴에 PASS가 금지되는지. 클로드는 회의 발언 전부, 다른 비서는 지목·회의 초반.
+
+    소집 출석 답변(rollcall)은 해당 없음.
+    """
     if item.get("rollcall"):
         return False
+    if agent == "claude":
+        return True
     return _is_mentioned(agent, item, meeting) or _is_early_turn(item, meeting)
+
+
+def is_pass_reply(text: str) -> bool:
+    """모델 답이 PASS(또는 빈 값)인지."""
+    stripped = (text or "").strip().strip(".!,。 ")
+    return not stripped or stripped.upper() == "PASS"
 
 
 def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
@@ -385,6 +460,15 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
     else:
         mention_line = ""
 
+    if agent == "claude":
+        # 클로드 전용: 리스크·놓친 조건·반론 전담 역할, PASS 안내 없이 매 턴 1~3문장.
+        user = CLAUDE_USER_TEMPLATE.format(
+            topic=topic or "(주제 없음)", mode_line=mode_line, dialog=dialog,
+            name=name, mention_line=mention_line,
+            participation_line=CLAUDE_NO_PASS_LINE)
+        system = CLAUDE_SYSTEM_PROMPT.format(name=name)
+        return system, user
+
     participation_line = ""
     if mentioned:
         participation_line = NO_PASS_MENTION_LINE
@@ -409,6 +493,9 @@ def _http_error_detail(exc: Exception) -> str:
 
 _GEMINI_VERSION = re.compile(r"gemini-(\d+(?:\.\d+)?)")
 GEMINI_MAX_OUTPUT_TOKENS = 512
+# claude-haiku-5-5는 내부 thinking에 출력 토큰을 쓰는 경우가 있어, 512로는 thinking만으로
+# 예산이 차서 text 블록이 빈 채(max_tokens) 돌아오는 일이 있다. 답을 받을 수 있게 여유를 둔다.
+ANTHROPIC_MAX_TOKENS = 1024
 
 
 def _gemini_uses_thinking_level(model: str) -> bool:
@@ -519,7 +606,7 @@ def _anthropic(model: str, key: str, system: str, user: str,
         content = user
     payload = {
         "model": model,
-        "max_tokens": 512,
+        "max_tokens": ANTHROPIC_MAX_TOKENS,
         "system": system,
         "messages": [{"role": "user", "content": content}],
     }
@@ -868,22 +955,54 @@ class AiWorker:
 
     # -- 한 항목 처리 ---------------------------------------------------
     def _retry_once_without_pass(self, agent: str, system: str, user: str,
-                                 images: Optional[list[dict]] = None) -> str:
+                                 images: Optional[list[dict]] = None,
+                                 note: str = NO_PASS_RETRY_NOTE) -> str:
         """지목·회의 초반인데 모델이 PASS를 냈을 때, 패스 금지를 못 박아 딱 한 번 다시 묻는다.
 
         실시간 검색 도구가 없어도 빠진 조건·리스크·대안을 짚으라고 다시 요구해,
         클로드가 확인 불가만 이유로 침묵하는 턴을 줄인다. 다시 PASS면 빈 문자열.
         """
         try:
-            raw = call_model(agent, system, user + NO_PASS_RETRY_NOTE, images)
+            raw = call_model(agent, system, user + note, images)
         except Exception as exc:
             print(f"[ai-worker] {agent} 패스 재요청 실패: {_http_error_detail(exc)[:200]}")
             return ""
         _bump(agent, calls=1)
         text = _clean(raw, agent, self.relay.NAMES.get(agent, agent), MAX_REPLY_CHARS)
-        if not text or text.strip(".!,?。 ").upper() == "PASS":
+        if not text or is_pass_reply(text):
             return ""
         return text
+
+    def _force_claude_reply(self, agent: str, system: str, user: str,
+                            images: Optional[list[dict]] = None) -> str:
+        """클로드가 PASS를 냈을 때 구체적인 반론·리스크 프롬프트로 다시 물어 실제 문장을 받는다.
+
+        `pass_is_blocked`로 1차 재요청, 그래도 PASS면 더 구체적인 강제 반론 프롬프트로 한 번 더
+        묻는다. 두 번 모두 PASS·빈 값이면 빈 문자열. API 오류는 호출자가 실패 처리하도록 올린다.
+        """
+        for note in (CLAUDE_PASS_RETRY_NOTE, CLAUDE_FORCE_RETRY_NOTE):
+            raw = call_model(agent, system, user + note, images)
+            _bump(agent, calls=1)
+            text = _clean(raw, agent, self.relay.NAMES.get(agent, agent), MAX_REPLY_CHARS)
+            if text and not is_pass_reply(text):
+                return text
+        return ""
+
+    def _handle_model_failure(self, agent: str, item: dict, meeting: dict,
+                              key: tuple, detail: str) -> None:
+        """모델 호출 실패(오류·타임아웃) 처리. 실제로 답을 못 받은 경우라 API 예외에 해당한다."""
+        print(f"[ai-worker] {agent} 모델 호출 실패: {detail[:400]}")
+        _bump(agent, calls=1, fail=1, last_error=detail[:300],
+              last_error_at=_now_iso())
+        self.error_until[agent] = time.monotonic() + ERROR_COOLDOWN
+        self.attempts[key] = self.attempts.get(key, 0) + 1
+        self._unclaim(agent, meeting)
+        if self.attempts[key] >= MAX_ATTEMPTS:
+            # 계속 실패하는 항목은 패스로 정리해 방이 멈추지 않게 한다
+            if self._finish(item, passed=True):
+                _bump(agent, passes=1)
+                self.attempts.pop(key, None)
+                self.spoke_at[(meeting.get("meeting_id"), agent)] = time.monotonic()
 
     def _speak(self, agent: str, item: dict, meeting: dict) -> None:
         key = (item["id"], agent)
@@ -899,26 +1018,25 @@ class AiWorker:
         try:
             raw = call_model(agent, system, user, images)
         except Exception as exc:
-            detail = _http_error_detail(exc)
-            print(f"[ai-worker] {agent} 모델 호출 실패: {detail[:400]}")
-            _bump(agent, calls=1, fail=1, last_error=detail[:300],
-                  last_error_at=_now_iso())
-            self.error_until[agent] = time.monotonic() + ERROR_COOLDOWN
-            self.attempts[key] = self.attempts.get(key, 0) + 1
-            self._unclaim(agent, meeting)
-            if self.attempts[key] >= MAX_ATTEMPTS:
-                # 계속 실패하는 항목은 패스로 정리해 방이 멈추지 않게 한다
-                if self._finish(item, passed=True):
-                    _bump(agent, passes=1)
-                    self.attempts.pop(key, None)
-                    self.spoke_at[(meeting.get("meeting_id"), agent)] = time.monotonic()
+            self._handle_model_failure(agent, item, meeting, key,
+                                       _http_error_detail(exc))
             return
 
         text = _clean(raw, agent, self.relay.NAMES.get(agent, agent),
                       ROLLCALL_MAX_REPLY_CHARS if item.get("rollcall")
                       else MAX_REPLY_CHARS)
-        is_pass = not text or text.strip(".!,。 ") .upper() == "PASS"
-        if is_pass and pass_is_blocked(agent, item, meeting):
+        is_pass = not text or is_pass_reply(text)
+        if is_pass and agent == "claude" and not item.get("rollcall"):
+            # 클로드는 PASS 원천 차단: 실제 문장을 받아낼 때까지 구체 프롬프트로 재요청하고,
+            # 그래도 PASS·빈 값이면 passed=True로 넘기지 않고 최소 리스크 점검 문장을 남긴다.
+            try:
+                forced = self._force_claude_reply(agent, system, user, images)
+            except Exception as exc:
+                self._handle_model_failure(agent, item, meeting, key,
+                                           _http_error_detail(exc))
+                return
+            text, is_pass = (forced or CLAUDE_FALLBACK_REPLY), False
+        elif is_pass and pass_is_blocked(agent, item, meeting):
             # 지목·초반 턴에서는 패스를 그대로 넘기지 않고 한 번 더 발언을 요구한다.
             retry_text = self._retry_once_without_pass(agent, system, user, images)
             if retry_text:
