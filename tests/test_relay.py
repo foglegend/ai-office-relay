@@ -1650,7 +1650,7 @@ def test_worker_pass_rule_is_narrowed():
         meeting)
 
     for text in (system, user):
-        assert "PASS는 앞선 발언과 내용이 완전히 겹칠 때만" in text
+        assert "PASS는 앞선 발언과 결론·근거가 완전히 같" in text
         assert "논리적 허점·전제 점검·장단점·리스크·확인 필요 사항" in text
         assert "PASS하지 말고 핵심 1~3문장으로 반드시 답한다" in text
     # 모르면 모른다고 밝히는 원칙은 유지하되, 그것만으로 PASS하지 않는다
@@ -1665,6 +1665,151 @@ def test_worker_pass_rule_is_narrowed():
         FakeRelay(), {"source": "claude", "topic": "집합", "rollcall": True},
         meeting)
     assert "PASS" not in rs and "PASS" not in ru
+
+
+def _prompt_relay():
+    class FakeRelay:
+        NAMES = {"claude": "클로드", "gemini": "제미나이", "web": "대표님"}
+
+        def recent_context(self, agenda_id=None):
+            return [{"name": "대표님", "source": "web", "text": "숙소 요금 비교해줘"}]
+
+    return FakeRelay()
+
+
+def test_worker_participation_guide_allows_no_pass_without_search():
+    """검색 도구가 없다는 이유만으로 PASS하지 않고 대안·리스크·맹점을 보태라고 지침에 못 박는다."""
+    import ai_worker
+
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 6,
+               "participants": ["claude", "gemini"], "mentioned": []}
+    item = {"source": "claude", "topic": "숙소 요금", "turn_index": 7,
+            "rollcall": False}
+    system, user = ai_worker.build_prompt(_prompt_relay(), item, meeting)
+
+    # 시스템·유저 양쪽에 '확인 필요로 열어 두고 대신 보탠다'는 참여 지침이 있다
+    for text in (system, user):
+        assert "빠진 조건" in text and "숨은 리스크" in text and "실행 대안" in text
+        assert "1가지라도" in text or "최소 1가지" in text
+    assert "실시간 웹 검색" in system and "도구가 없다는 이유만으로 PASS하지 않는다" in system
+    assert "검색 도구가 없어" in user
+    assert "다른 비서 의견의 맹점" in system
+    assert "'모르겠다'·'확인 불가'·'정보 없음'은 PASS 사유가 아니다" in system
+    # 중반 이후·지목 없음 → 패스 금지 줄은 붙지 않는다
+    assert "[패스 금지]" not in user
+    assert ai_worker.pass_is_blocked("claude", item, meeting) is False
+
+
+def test_worker_mention_and_early_turn_forbid_pass():
+    """대표님이 지목했거나 회의 첫 3턴이면 PASS 금지 줄이 붙고, 패스가 막힌다."""
+    import ai_worker
+
+    relay = _prompt_relay()
+    base = {"mode": "free", "meeting_turns": 12, "speech_count": 6,
+            "participants": ["claude", "gemini"]}
+
+    # ① 대표님이 @클로드로 지목
+    meeting = dict(base, mentioned=["claude"])
+    item = {"source": "claude", "topic": "숙소", "turn_index": 7, "rollcall": False,
+            "mentioned": ["claude"]}
+    _system, user = ai_worker.build_prompt(relay, item, meeting)
+    assert "[패스 금지]" in user and "지목" in user
+    assert ai_worker.pass_is_blocked("claude", item, meeting) is True
+
+    # ② 회의 첫 3턴(초반) — 지목 없음
+    meeting = dict(base, mentioned=[], speech_count=0)
+    item = {"source": "claude", "topic": "숙소", "turn_index": 1, "rollcall": False}
+    _system, user = ai_worker.build_prompt(relay, item, meeting)
+    assert "[패스 금지]" in user and "회의 초반" in user
+    assert ai_worker.pass_is_blocked("claude", item, meeting) is True
+
+    # ③ 4턴 이후·지목 없음 → 막지 않는다
+    item = {"source": "claude", "topic": "숙소", "turn_index": 4, "rollcall": False}
+    _system, user = ai_worker.build_prompt(relay, item, dict(base, mentioned=[]))
+    assert "[패스 금지]" not in user
+    assert ai_worker.pass_is_blocked("claude", item, dict(base, mentioned=[])) is False
+
+    # 소집 출석 답변은 초반이어도 패스 금지 대상이 아니다
+    rollcall_item = {"source": "claude", "topic": "집합", "turn_index": 1,
+                     "rollcall": True}
+    assert ai_worker.pass_is_blocked("claude", rollcall_item, dict(base, mentioned=[])) is False
+
+
+def test_worker_retries_once_when_early_turn_reply_is_pass(session_headers, monkeypatch):
+    """회의 초반에 클로드가 PASS를 내면, 패스 금지를 못 박아 한 번 더 물어 발언을 받아낸다."""
+    import ai_worker
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append(user)
+        if "[재요청]" in user:
+            return ("요금은 실시간 확인이 안 되니 '확인 필요'로 두고, 후보의 조식·주차 포함 여부와 "
+                    "2박 총액 기준 비교가 빠졌어. 오늘 밤 각 사 예약 페이지에서 총액만 확인하면 돼.")
+        return "PASS"
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    send(session_headers, message="김포 숙소 후보를 비교해줘", participants=["claude"])
+    worker._tick()
+
+    items = [i for i in main.store.state["items"] if i["source"] == "claude"]
+    answered = [i for i in items if i["status"] == "done"]
+    assert len(answered) == 1
+    assert answered[0]["passed"] is False          # 패스로 끝나지 않았다
+    assert "확인 필요" in answered[0]["reply"]
+    assert len(calls) == 2 and "[재요청]" in calls[1]
+
+
+def test_worker_keeps_pass_on_late_unmentioned_turn(session_headers, monkeypatch):
+    """지목도 없고 회의 중반이면 같은 말을 되풀이하지 않도록 PASS를 그대로 인정한다."""
+    import ai_worker
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append(user)
+        return "PASS"
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    result = send(session_headers, message="김포 숙소 후보를 비교해줘", participants=["claude"])
+    for item in main.store.state["items"]:
+        if item["source"] == "claude":
+            item["turn_index"] = 9
+    main.store.state["meetings"][result["meeting_id"]]["speech_count"] = 8
+    worker._tick()
+
+    items = [i for i in main.store.state["items"] if i["source"] == "claude"]
+    assert items[0]["status"] == "done"
+    assert items[0]["passed"] is True
+    assert len(calls) == 1                       # 재요청 없이 한 번만 호출
+
+
+def test_worker_does_not_retry_pass_on_rollcall(session_headers, monkeypatch):
+    """소집 출석 답변은 초반이어도 패스로 정리되고 재요청하지 않는다."""
+    import ai_worker
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append(user)
+        return "PASS"
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    send(session_headers, message="집합", participants=["claude"])
+    worker._tick()
+
+    items = [i for i in main.store.state["items"] if i["source"] == "claude"]
+    assert items[0]["status"] == "done" and items[0]["passed"] is True
+    assert len(calls) == 1
 
 
 # ---------------------------------------------------------------- 이미지(Vision)
