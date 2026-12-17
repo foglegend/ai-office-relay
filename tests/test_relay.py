@@ -1309,7 +1309,7 @@ def test_worker_anthropic_payload_omits_temperature(monkeypatch):
     payload = captured["json"]
     assert "temperature" not in payload
     assert payload["model"] == "claude-haiku-5-5"
-    assert payload["max_tokens"] == 512
+    assert payload["max_tokens"] == ai_worker.ANTHROPIC_MAX_TOKENS == 1024
     assert payload["system"] == "시스템"
     assert payload["messages"] == [{"role": "user", "content": "사용자"}]
     assert captured["headers"]["x-api-key"] == "test-key"
@@ -1634,19 +1634,22 @@ def test_worker_gemini_gives_up_after_bounded_retry_and_fallback(monkeypatch):
 
 
 def test_worker_pass_rule_is_narrowed():
-    """PASS는 앞선 발언과 완전히 겹칠 때만 — '모른다'는 이유만으로 턴을 넘기지 않는다."""
+    """PASS는 앞선 발언과 완전히 겹칠 때만 — '모른다'는 이유만으로 턴을 넘기지 않는다.
+
+    클로드에는 PASS 규칙 자체가 빠지므로(별도 테스트 참조) 일반 비서(제미나이)로 검증한다.
+    """
     import ai_worker
 
     class FakeRelay:
-        NAMES = {"claude": "클로드", "web": "대표님"}
+        NAMES = {"gemini": "제미나이", "web": "대표님"}
 
         def recent_context(self, agenda_id=None):
             return [{"name": "대표님", "source": "web", "text": "안건을 토론해줘"}]
 
     meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 0,
-               "participants": ["claude", "gemini"], "mentioned": []}
+               "participants": ["gemini", "claude"], "mentioned": []}
     system, user = ai_worker.build_prompt(
-        FakeRelay(), {"source": "claude", "topic": "안건", "rollcall": False},
+        FakeRelay(), {"source": "gemini", "topic": "안건", "rollcall": False},
         meeting)
 
     for text in (system, user):
@@ -1662,7 +1665,7 @@ def test_worker_pass_rule_is_narrowed():
 
     # 출석 확인 프롬프트에는 PASS 규칙이 들어가지 않는다
     rs, ru = ai_worker.build_prompt(
-        FakeRelay(), {"source": "claude", "topic": "집합", "rollcall": True},
+        FakeRelay(), {"source": "gemini", "topic": "집합", "rollcall": True},
         meeting)
     assert "PASS" not in rs and "PASS" not in ru
 
@@ -1678,12 +1681,15 @@ def _prompt_relay():
 
 
 def test_worker_participation_guide_allows_no_pass_without_search():
-    """검색 도구가 없다는 이유만으로 PASS하지 않고 대안·리스크·맹점을 보태라고 지침에 못 박는다."""
+    """검색 도구가 없다는 이유만으로 PASS하지 않고 대안·리스크·맹점을 보태라고 지침에 못 박는다.
+
+    이 참여 지침은 클로드가 아닌 일반 비서에게 적용된다(클로드는 PASS 자체가 금지).
+    """
     import ai_worker
 
     meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 6,
-               "participants": ["claude", "gemini"], "mentioned": []}
-    item = {"source": "claude", "topic": "숙소 요금", "turn_index": 7,
+               "participants": ["gemini", "claude"], "mentioned": []}
+    item = {"source": "gemini", "topic": "숙소 요금", "turn_index": 7,
             "rollcall": False}
     system, user = ai_worker.build_prompt(_prompt_relay(), item, meeting)
 
@@ -1697,42 +1703,42 @@ def test_worker_participation_guide_allows_no_pass_without_search():
     assert "'모르겠다'·'확인 불가'·'정보 없음'은 PASS 사유가 아니다" in system
     # 중반 이후·지목 없음 → 패스 금지 줄은 붙지 않는다
     assert "[패스 금지]" not in user
-    assert ai_worker.pass_is_blocked("claude", item, meeting) is False
+    assert ai_worker.pass_is_blocked("gemini", item, meeting) is False
 
 
 def test_worker_mention_and_early_turn_forbid_pass():
-    """대표님이 지목했거나 회의 첫 3턴이면 PASS 금지 줄이 붙고, 패스가 막힌다."""
+    """대표님이 지목했거나 회의 첫 3턴이면 PASS 금지 줄이 붙고, 패스가 막힌다(일반 비서)."""
     import ai_worker
 
     relay = _prompt_relay()
     base = {"mode": "free", "meeting_turns": 12, "speech_count": 6,
-            "participants": ["claude", "gemini"]}
+            "participants": ["gemini", "claude"]}
 
-    # ① 대표님이 @클로드로 지목
-    meeting = dict(base, mentioned=["claude"])
-    item = {"source": "claude", "topic": "숙소", "turn_index": 7, "rollcall": False,
-            "mentioned": ["claude"]}
+    # ① 대표님이 @제미나이로 지목
+    meeting = dict(base, mentioned=["gemini"])
+    item = {"source": "gemini", "topic": "숙소", "turn_index": 7, "rollcall": False,
+            "mentioned": ["gemini"]}
     _system, user = ai_worker.build_prompt(relay, item, meeting)
     assert "[패스 금지]" in user and "지목" in user
-    assert ai_worker.pass_is_blocked("claude", item, meeting) is True
+    assert ai_worker.pass_is_blocked("gemini", item, meeting) is True
 
     # ② 회의 첫 3턴(초반) — 지목 없음
     meeting = dict(base, mentioned=[], speech_count=0)
-    item = {"source": "claude", "topic": "숙소", "turn_index": 1, "rollcall": False}
+    item = {"source": "gemini", "topic": "숙소", "turn_index": 1, "rollcall": False}
     _system, user = ai_worker.build_prompt(relay, item, meeting)
     assert "[패스 금지]" in user and "회의 초반" in user
-    assert ai_worker.pass_is_blocked("claude", item, meeting) is True
+    assert ai_worker.pass_is_blocked("gemini", item, meeting) is True
 
     # ③ 4턴 이후·지목 없음 → 막지 않는다
-    item = {"source": "claude", "topic": "숙소", "turn_index": 4, "rollcall": False}
+    item = {"source": "gemini", "topic": "숙소", "turn_index": 4, "rollcall": False}
     _system, user = ai_worker.build_prompt(relay, item, dict(base, mentioned=[]))
     assert "[패스 금지]" not in user
-    assert ai_worker.pass_is_blocked("claude", item, dict(base, mentioned=[])) is False
+    assert ai_worker.pass_is_blocked("gemini", item, dict(base, mentioned=[])) is False
 
     # 소집 출석 답변은 초반이어도 패스 금지 대상이 아니다
-    rollcall_item = {"source": "claude", "topic": "집합", "turn_index": 1,
+    rollcall_item = {"source": "gemini", "topic": "집합", "turn_index": 1,
                      "rollcall": True}
-    assert ai_worker.pass_is_blocked("claude", rollcall_item, dict(base, mentioned=[])) is False
+    assert ai_worker.pass_is_blocked("gemini", rollcall_item, dict(base, mentioned=[])) is False
 
 
 def test_worker_retries_once_when_early_turn_reply_is_pass(session_headers, monkeypatch):
@@ -1764,10 +1770,10 @@ def test_worker_retries_once_when_early_turn_reply_is_pass(session_headers, monk
 
 
 def test_worker_keeps_pass_on_late_unmentioned_turn(session_headers, monkeypatch):
-    """지목도 없고 회의 중반이면 같은 말을 되풀이하지 않도록 PASS를 그대로 인정한다."""
+    """지목도 없고 회의 중반이면 같은 말을 되풀이하지 않도록 PASS를 그대로 인정한다(일반 비서)."""
     import ai_worker
 
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     calls = []
 
     def fake_call_model(agent, system, user, images=None):
@@ -1777,14 +1783,14 @@ def test_worker_keeps_pass_on_late_unmentioned_turn(session_headers, monkeypatch
     monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
     worker = ai_worker.AiWorker(main)
 
-    result = send(session_headers, message="김포 숙소 후보를 비교해줘", participants=["claude"])
+    result = send(session_headers, message="김포 숙소 후보를 비교해줘", participants=["gemini"])
     for item in main.store.state["items"]:
-        if item["source"] == "claude":
+        if item["source"] == "gemini":
             item["turn_index"] = 9
     main.store.state["meetings"][result["meeting_id"]]["speech_count"] = 8
     worker._tick()
 
-    items = [i for i in main.store.state["items"] if i["source"] == "claude"]
+    items = [i for i in main.store.state["items"] if i["source"] == "gemini"]
     assert items[0]["status"] == "done"
     assert items[0]["passed"] is True
     assert len(calls) == 1                       # 재요청 없이 한 번만 호출
@@ -1810,6 +1816,140 @@ def test_worker_does_not_retry_pass_on_rollcall(session_headers, monkeypatch):
     items = [i for i in main.store.state["items"] if i["source"] == "claude"]
     assert items[0]["status"] == "done" and items[0]["passed"] is True
     assert len(calls) == 1
+
+
+def test_worker_claude_role_guide_and_no_pass_prompt():
+    """클로드에게만 리스크·놓친 조건·반론 전담 역할을 넣고, PASS 허용 안내 없이 매 턴 발언을 못 박는다."""
+    import ai_worker
+
+    relay = _prompt_relay()
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 8,
+               "participants": ["claude", "gemini"], "mentioned": []}
+    item = {"source": "claude", "topic": "롯데월드 방문", "turn_index": 9,
+            "rollcall": False}
+    system, user = ai_worker.build_prompt(relay, item, meeting)
+
+    for text in (system, user):
+        assert "리스크·놓친 조건·반론 전담" in text
+        assert "빠진 변수" in text and "날짜·나이·휴무·추가 비용·이동 동선" in text
+        assert "최악의 경우(운휴·매진·대기)" in text
+        assert "1~3문장" in text
+        assert "절대 PASS만 출력하지 마라" in text
+    # PASS를 허용하는 안내(예외적 PASS 사용)는 클로드 프롬프트에서 빠진다
+    for text in (system, user):
+        assert "PASS는 앞선 발언과 결론·근거가 완전히 같" not in text
+        assert "예외적으로 쓴다" not in text
+        assert "정확히 PASS 만 출력한다" not in text
+    assert "[패스 금지]" in user
+
+    # 다른 비서(제미나이)에게는 클로드 전담 역할이 들어가지 않는다
+    other_item = {"source": "gemini", "topic": "롯데월드 방문", "turn_index": 9,
+                  "rollcall": False}
+    other_system, other_user = ai_worker.build_prompt(relay, other_item, meeting)
+    assert "리스크·놓친 조건·반론 전담" not in other_system
+    assert "리스크·놓친 조건·반론 전담" not in other_user
+
+    # 소집 출석 답변에는 클로드 역할 지침이 들어가지 않는다
+    rs, ru = ai_worker.build_prompt(
+        relay, {"source": "claude", "topic": "집합", "rollcall": True}, meeting)
+    assert "리스크·놓친 조건·반론 전담" not in rs and "리스크·놓친 조건·반론 전담" not in ru
+    assert "PASS" not in rs and "PASS" not in ru
+
+
+def test_worker_claude_pass_blocked_on_every_turn():
+    """클로드는 지목·초반이 아니어도 모든 회의 턴에서 PASS가 금지된다(출석 답변 제외)."""
+    import ai_worker
+
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 8,
+               "participants": ["claude", "gemini"], "mentioned": []}
+    late = {"source": "claude", "topic": "숙소", "turn_index": 9, "rollcall": False}
+    assert ai_worker.pass_is_blocked("claude", late, meeting) is True
+    assert ai_worker.pass_is_blocked("gemini", dict(late, source="gemini"), meeting) is False
+    rollcall = {"source": "claude", "topic": "집합", "turn_index": 1, "rollcall": True}
+    assert ai_worker.pass_is_blocked("claude", rollcall, meeting) is False
+
+
+def test_worker_claude_forces_concrete_retry_when_first_retry_passes(session_headers, monkeypatch):
+    """클로드가 중반 턴에서 PASS를 내면 1차 재요청 → 그래도 PASS면 강제 반론 프롬프트로 문장을 받는다."""
+    import ai_worker
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append(user)
+        if "[강제 발언]" in user:
+            return ("주말 오후엔 대기가 길고 운휴 가능성도 있어. 입장권 시간 지정과 대체 일정을 "
+                    "미리 정해 두는 게 안전해. 대기 시간은 확인 필요야.")
+        return "PASS"
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    result = send(session_headers, message="롯데월드 주말 방문 계획", participants=["claude"])
+    for item in main.store.state["items"]:
+        if item["source"] == "claude":
+            item["turn_index"] = 9
+    main.store.state["meetings"][result["meeting_id"]]["speech_count"] = 8
+    worker._tick()
+
+    items = [i for i in main.store.state["items"] if i["source"] == "claude"]
+    assert items[0]["status"] == "done"
+    assert items[0]["passed"] is False           # 중반 턴이어도 클로드는 패스하지 않는다
+    assert "운휴" in items[0]["reply"] and "대기" in items[0]["reply"]
+    assert len(calls) == 3
+    assert "[재요청]" in calls[1] and "[강제 발언]" in calls[2]
+
+
+def test_worker_claude_never_finishes_as_pass(session_headers, monkeypatch):
+    """모델이 재요청에도 계속 PASS·빈 값을 내도 클로드는 passed=True로 넘기지 않고 발언을 확보한다."""
+    import ai_worker
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    def fake_call_model(agent, system, user, images=None):
+        calls.append(user)
+        return "PASS." if len(calls) < 3 else "   "
+
+    monkeypatch.setattr(ai_worker, "call_model", fake_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    send(session_headers, message="김포 숙소 후보를 비교해줘", participants=["claude"])
+    worker._tick()
+
+    items = [i for i in main.store.state["items"] if i["source"] == "claude"]
+    assert items[0]["status"] == "done"
+    assert items[0]["passed"] is False
+    assert items[0]["reply"] == ai_worker.CLAUDE_FALLBACK_REPLY
+    assert "리스크 점검" in items[0]["reply"]
+    assert len(calls) == 3
+
+
+def test_worker_claude_api_error_is_exempt_from_pass_block(session_headers, monkeypatch):
+    """클로드라도 API 오류·타임아웃은 예외 — 재요청 루프 없이 기존 실패 처리(MAX_ATTEMPTS 뒤 패스 정리)."""
+    import ai_worker
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    calls = []
+
+    def failing_call_model(agent, system, user, images=None):
+        calls.append(user)
+        raise RuntimeError("upstream timeout")
+
+    monkeypatch.setattr(ai_worker, "call_model", failing_call_model)
+    worker = ai_worker.AiWorker(main)
+
+    send(session_headers, message="김포 숙소 후보를 비교해줘", participants=["claude"])
+    for _ in range(ai_worker.MAX_ATTEMPTS):
+        worker.error_until.clear()               # 쿨다운을 건너뛰고 시도 횟수를 채운다
+        worker._tick()
+
+    items = [i for i in main.store.state["items"] if i["source"] == "claude"]
+    assert items[0]["status"] == "done"
+    assert items[0]["passed"] is True             # API 실패는 예외 — 방이 멈추지 않게 패스로 정리
+    assert not items[0].get("reply")
+    assert len(calls) == ai_worker.MAX_ATTEMPTS  # 재요청 프롬프트 없이 시도 횟수만큼
 
 
 # ---------------------------------------------------------------- 이미지(Vision)
