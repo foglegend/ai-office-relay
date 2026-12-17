@@ -1965,42 +1965,64 @@ def _tone_relay():
     return FakeRelay()
 
 
-def test_worker_claude_and_gpt_use_polite_korean_to_ceo():
-    """클로드·챗지피티는 회의·1:1·출석 답변 모두에서 대표님께 존댓말(해요체)을 쓰도록 못 박는다."""
+def test_worker_claude_and_gpt_match_gemini_rok_tone_with_polite_to_ceo():
+    """클로드·챗지피티는 제미나이·그록과 같은 반말 대화체를 쓰고, 대표님께 직접 말할 때만
+    존댓말(해요체)을 쓰도록 못 박는다(전면 존댓말 강제는 없어졌다)."""
     import ai_worker
 
     relay = _tone_relay()
     meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 6,
                "participants": ["claude", "gpt", "gemini", "rok"], "mentioned": []}
     for agent in ("claude", "gpt"):
-        #① 회의 발언
+        #① 회의 발언 — 제미나이·그록과 같은 말투 줄
         item = {"source": agent, "topic": "김포 숙소 비교", "turn_index": 7,
                 "rollcall": False}
         system, user = ai_worker.build_prompt(relay, item, meeting)
         for text in (system, user):
-            assert "존댓말(해요체)" in text
+            assert "존댓말" in text
             assert "반말" in text
-        assert "대표님께 말할 때는 반드시 존댓말(해요체)" in system
-        assert "답변 전체를 존댓말(해요체)로 쓴다" in system
-        assert "한국어 반말 대화체" not in system      # 반말 지침이 남아 있으면 안 된다
-        assert "[존댓말]" in user
+        assert "한국어 반말 대화체" in system
+        assert "대표님께 직접 말하거나 보고할 때는 존댓말" in system
+        assert "핵심부터 1~4문장" in system and "600자" in system
+        assert "답변 전체를 존댓말" not in system      # 전면 존댓말 강제가 남아 있으면 안 된다
+        assert "반말은 금지" not in system
+        assert "[말투]" in user
+        assert "비서들끼리 주고받을 때는 반말" in user
 
-        #② 1:1 단독 요청(회의 없이 그 비서에게만 온 항목)
+        #② 1:1 단독 요청(회의 없이 그 비서에게만 온 항목) — 대표님께 직접 답하므로 존댓말
         solo = {"source": agent, "message": "김포 숙소 후보 정리해줘", "rollcall": False}
         solo_system, solo_user = ai_worker.build_prompt(
             relay, solo, {"mode": "free", "meeting_turns": 0, "speech_count": 0,
                           "participants": [agent], "mentioned": []})
-        assert "존댓말(해요체)" in solo_system and "반말" in solo_system
-        assert "[존댓말]" in solo_user
-        assert "한국어 반말" not in solo_system
+        assert "한국어 반말 대화체" in solo_system
+        assert "대표님께 직접 말하거나 보고할 때는 존댓말" in solo_system
+        assert "[말투]" in solo_user
+        assert "답변 전체를 존댓말" not in solo_system
 
-        #③ 소집·출석 답변
+        #③ 소집·출석 답변 — 대표님께 직접 보고하는 한 문장이라 존댓말 그대로
         rs, ru = ai_worker.build_prompt(
             relay, {"source": agent, "topic": "집합", "rollcall": True}, meeting)
         assert "대표님께 존댓말(해요체), 정확히 한 문장" in rs
         assert "반말은 쓰지 않는다" in rs
         assert "한국어 반말, 정확히 한 문장" not in rs
-        assert "[존댓말]" in ru
+        assert "[말투]" in ru
+
+
+def test_worker_polite_tone_line_mirrors_gemini_rok_tone_line():
+    """존댓말 비서의 말투 줄이 제미나이·그록의 말투 줄과 같은 형태·길이·리듬을 쓴다."""
+    import ai_worker
+
+    banmal = ai_worker.TONE_BANMAL_LINE
+    polite = ai_worker.POLITE_SPEECH_GUIDE
+    # 같은 불릿 한 줄로 시작·끝나고, 양끝 공백을 뺀 길이 차이가 크지 않다
+    assert banmal.startswith("- ") and polite.startswith("- ")
+    assert banmal.endswith("인사·자기소개·이름 반복은 하지 않는다.\n")
+    assert polite.endswith("인사·자기소개·이름 반복은 하지 않는다.\n")
+    assert "핵심부터 1~4문장, 방 상한 600자를 넘기지 않는다." in polite
+    assert abs(len(polite) - len(banmal)) <= 40
+    # 시스템 머리는 말투 줄만 다르고 나머지는 같다
+    assert ai_worker.SYSTEM_HEAD_POLITE == ai_worker.SYSTEM_HEAD.replace(
+        ai_worker.TONE_BANMAL_LINE, ai_worker.POLITE_SPEECH_GUIDE)
 
 
 def test_worker_gemini_and_rok_keep_banmal():
@@ -2022,7 +2044,6 @@ def test_worker_gemini_and_rok_keep_banmal():
             relay, {"source": agent, "topic": "집합", "rollcall": True}, meeting)
         assert "- 한국어 반말, 정확히 한 문장, 30자 안팎." in rs
         assert "존댓말" not in rs and "존댓말" not in ru
-
     # 제미나이·그록이 쓰는 공용 프롬프트는 종전 그대로다
     assert ai_worker.SYSTEM_PROMPT == (
         ai_worker.SYSTEM_HEAD + ai_worker.ANSWER_GUIDELINES
@@ -2032,12 +2053,14 @@ def test_worker_gemini_and_rok_keep_banmal():
 
 
 def test_worker_polite_tone_survives_claude_retries_and_fallback():
-    """클로드 재요청·강제 발언 프롬프트에도 존댓말이 따라가고, 대체 문장도 존댓말이다."""
+    """클로드 재요청·강제 발언 프롬프트에도 말투(비서끼리 반말·대표님께 존댓말)가 따라가고,
+    대체 문장은 대표님이 읽으므로 존댓말이다."""
     import ai_worker
 
     for note in (ai_worker.CLAUDE_PASS_RETRY_NOTE, ai_worker.CLAUDE_FORCE_RETRY_NOTE):
-        assert "존댓말" in note
+        assert "존댓말" in note and "반말" in note
     assert "존댓말" in ai_worker.POLITE_RETRY_REMINDER
+    assert "반말" in ai_worker.POLITE_RETRY_REMINDER
     # 재요청까지 모두 PASS면 이 문장이 그대로 대표님께 올라간다 → 반말이면 안 된다
     assert ai_worker.CLAUDE_FALLBACK_REPLY.endswith("막아야 해요.")
     assert "야 해." not in ai_worker.CLAUDE_FALLBACK_REPLY
@@ -2045,7 +2068,7 @@ def test_worker_polite_tone_survives_claude_retries_and_fallback():
 
 
 def test_worker_claude_forced_retry_prompts_keep_polite_tone(session_headers, monkeypatch):
-    """실제 재요청 호출에 존댓말 지침이 실려 나가는지(클로드)."""
+    """클로드 재요청 호출마다 말투 지침(대표님께 존댓말)이 실려 나간다."""
     import ai_worker
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
@@ -2073,7 +2096,7 @@ def test_worker_claude_forced_retry_prompts_keep_polite_tone(session_headers, mo
 
 
 def test_worker_gpt_pass_retry_keeps_polite_tone(session_headers, monkeypatch):
-    """챗지피티가 PASS를 내 다시 물을 때도 존댓말 지침이 붙는다."""
+    """챗지피티가 PASS를 내 다시 물을 때도 말투 지침(대표님께 존댓말)이 붙는다."""
     import ai_worker
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
@@ -2096,8 +2119,9 @@ def test_worker_gpt_pass_retry_keeps_polite_tone(session_headers, monkeypatch):
     assert items[0]["status"] == "done"
     assert items[0]["passed"] is False
     assert len(calls) == 2
-    assert "존댓말(해요체)" in calls[0][0] and "[존댓말]" in calls[0][1]
-    assert "존댓말" in calls[1][1]          # 재요청 문구에도 존댓말 재강조
+    assert "대표님께 직접 말하거나 보고할 때는 존댓말" in calls[0][0]
+    assert "[말투]" in calls[0][1]
+    assert "존댓말" in calls[1][1]          # 재요청 문구에도 말투 재강조
 
 
 # ---------------------------------------------------------------- 이미지(Vision)
