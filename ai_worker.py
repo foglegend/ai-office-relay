@@ -5,6 +5,9 @@
 
 - 환경변수(GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY)가
   비어 있는 비서는 조용히 건너뛴다. 키가 하나도 없으면 스레드는 대기만 한다.
+- 그록(rok)은 OPENROUTER_API_KEY가 있으면 xAI 직결 대신 OpenRouter
+  (https://openrouter.ai/api/v1/chat/completions, 기본 모델 x-ai/grok-4.20)로
+  보낸다. xAI 잔액이 0이어도 그록이 계속 답하게 하기 위한 경로다.
 - 발언 자격은 서버 규칙을 그대로 따르기 위해 /api/chat/claim·/api/chat/reply
   엔드포인트 함수를 직접 호출한다(같은 프로세스 안 로컬 호출, API 키 불필요).
   따라서 손들기 큐, 지목 우선, 60초 대기, 연속 발언 차단, 턴 상한, 중복
@@ -12,7 +15,7 @@
 - 모델 호출이 실패해도 서버는 죽지 않는다. 로그만 남기고 그 항목을 다시
   시도하며, 반복 실패하거나 오래된 항목은 패스로 정리해 방이 멈추지 않게 한다.
 - 모델은 환경변수로 바꿀 수 있다(GEMINI_MODEL, OPENAI_MODEL, ANTHROPIC_MODEL,
-  XAI_MODEL).
+  XAI_MODEL, OPENROUTER_MODEL).
 """
 
 import base64
@@ -44,6 +47,21 @@ KEY_ENV = {
     "claude": "ANTHROPIC_API_KEY",
     "rok": "XAI_API_KEY",
 }
+
+# 그록(rok) 전용 OpenRouter 경로. OPENROUTER_API_KEY가 있으면 xAI 직결보다 우선한다.
+# (Render의 XAI_API_KEY는 잔액 0으로 403을 내므로 OpenRouter 크레딧으로 답한다.)
+OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
+OPENROUTER_MODEL_ENV = "OPENROUTER_MODEL"
+OPENROUTER_FALLBACK_MODEL_ENV = "OPENROUTER_FALLBACK_MODEL"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_DEFAULT_MODEL = "x-ai/grok-4.20"
+# OpenRouter가 앱 이름·출처를 보여주도록 붙이는 헤더(비밀값 아님).
+OPENROUTER_HEADERS = {
+    "HTTP-Referer": "https://pickle.com",
+    "X-Title": "Pickle AI Office",
+}
+# 이미지 페이로드를 거부하는 응답. 이때는 사진을 빼고 텍스트만으로 한 번 더 보낸다.
+OPENROUTER_IMAGE_REJECT_STATUS = {400, 413, 415, 422}
 
 MODEL_ENV = {
     "gemini": "GEMINI_MODEL",
@@ -130,11 +148,27 @@ def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
 
+def route_for(agent: str) -> str:
+    """그록은 OpenRouter 키가 있으면 OpenRouter, 없으면 xAI 직결로 보낸다."""
+    if agent == "rok":
+        return "openrouter" if _env(OPENROUTER_KEY_ENV) else "xai"
+    return agent
+
+
+def key_env_for(agent: str) -> str:
+    if agent == "rok" and route_for(agent) == "openrouter":
+        return OPENROUTER_KEY_ENV
+    return KEY_ENV[agent]
+
+
 def api_key(agent: str) -> str:
-    return _env(KEY_ENV[agent])
+    return _env(key_env_for(agent))
 
 
 def model_for(agent: str) -> str:
+    if agent == "rok" and route_for(agent) == "openrouter":
+        # XAI_MODEL은 xAI 직결용 이름이라 OpenRouter에는 쓰지 않는다.
+        return _env(OPENROUTER_MODEL_ENV, OPENROUTER_DEFAULT_MODEL) or OPENROUTER_DEFAULT_MODEL
     return _env(MODEL_ENV[agent], DEFAULT_MODEL[agent]) or DEFAULT_MODEL[agent]
 
 
@@ -163,10 +197,13 @@ def status_snapshot() -> dict:
         agents = {}
         for agent in AGENTS:
             row = dict(_status[agent])
+            route = route_for(agent)
             row["enabled"] = bool(api_key(agent))
-            row["provider"] = PROVIDER_LABEL[agent]
+            row["provider"] = ("OpenRouter (xAI Grok)" if route == "openrouter"
+                               else PROVIDER_LABEL[agent])
             row["model"] = model_for(agent)
-            row["key_env"] = KEY_ENV[agent]
+            row["key_env"] = key_env_for(agent)
+            row["route"] = route
             agents[agent] = row
     return {
         "ok": True,
@@ -562,7 +599,8 @@ def _gemini(model: str, key: str, system: str, user: str,
 
 
 def _openai_style(url: str, model: str, key: str, system: str, user: str,
-                  images: Optional[list[dict]] = None) -> str:
+                  images: Optional[list[dict]] = None,
+                  extra_headers: Optional[dict] = None) -> str:
     if images:
         content = [{"type": "text", "text": user}]
         for image in images:
@@ -581,8 +619,10 @@ def _openai_style(url: str, model: str, key: str, system: str, user: str,
         "temperature": 0.85,
         "max_tokens": 512,
     }
+    headers = {"Authorization": f"Bearer {key}"}
+    headers.update(extra_headers or {})
     with httpx.Client(timeout=60.0) as client:
-        resp = client.post(url, headers={"Authorization": f"Bearer {key}"}, json=payload)
+        resp = client.post(url, headers=headers, json=payload)
     resp.raise_for_status()
     data = resp.json()
     choices = data.get("choices") or []
@@ -620,6 +660,25 @@ def _anthropic(model: str, key: str, system: str, user: str,
     return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
 
 
+def _openrouter(model: str, key: str, system: str, user: str,
+                images: Optional[list[dict]] = None) -> str:
+    """OpenRouter 경유 호출. 이미지 페이로드가 거부되면 텍스트만으로 한 번 더 보낸다."""
+    def post(image_list: Optional[list[dict]]) -> str:
+        return _openai_style(OPENROUTER_URL, model, key, system, user, image_list,
+                             extra_headers=OPENROUTER_HEADERS)
+
+    try:
+        return post(images)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if not images or status not in OPENROUTER_IMAGE_REJECT_STATUS:
+            raise
+        detail = _http_error_detail(exc)[:160].replace("\n", " ")
+        print(f"[ai-worker] rok {model} 이미지 페이로드 거부({detail}) — "
+              "사진 없이 텍스트만으로 재시도")
+        return post(None)
+
+
 def _dispatch(agent: str, model: str, key: str, system: str, user: str,
               images: Optional[list[dict]] = None) -> str:
     if agent == "gemini":
@@ -628,6 +687,8 @@ def _dispatch(agent: str, model: str, key: str, system: str, user: str,
         return _openai_style("https://api.openai.com/v1/chat/completions",
                              model, key, system, user, images)
     if agent == "rok":
+        if route_for(agent) == "openrouter":
+            return _openrouter(model, key, system, user, images)
         return _openai_style("https://api.x.ai/v1/chat/completions",
                              model, key, system, user, images)
     if agent == "claude":
@@ -636,6 +697,9 @@ def _dispatch(agent: str, model: str, key: str, system: str, user: str,
 
 
 def fallback_for(agent: str) -> str:
+    if agent == "rok" and route_for(agent) == "openrouter":
+        # OpenRouter에서 검증된 대체 모델이 없으면 비워 둔다(대체 없이 오류 노출).
+        return _env(OPENROUTER_FALLBACK_MODEL_ENV)
     return _env(FALLBACK_MODEL_ENV[agent], DEFAULT_FALLBACK[agent]) or ""
 
 
@@ -705,7 +769,7 @@ def call_model(agent: str, system: str, user: str,
     """
     key = api_key(agent)
     if not key:
-        raise RuntimeError(f"{KEY_ENV[agent]} 없음")
+        raise RuntimeError(f"{key_env_for(agent)} 없음")
     model = model_for(agent)
     if agent == "gemini":
         return _call_gemini(key, model, system, user, images)

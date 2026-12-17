@@ -900,7 +900,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.17-claude-role"
+APP_VERSION = "2026.12.17-grok-openrouter"
 
 
 @app.get("/healthz")

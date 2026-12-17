@@ -2078,6 +2078,7 @@ def test_worker_openai_compat_includes_image_url(monkeypatch):
     """OpenAI·xAI 페이로드의 user content가 텍스트 + image_url(data URI) 목록이 된다."""
     import ai_worker
 
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)  # 이 테스트는 xAI 직결 경로 고정
     captured = []
 
     class FakeResponse:
@@ -2227,3 +2228,179 @@ def test_worker_vision_sends_image_on_discussion_but_not_rollcall(
     worker._tick()
     assert len(calls) == 3
     assert calls[2]["images"] == []
+
+
+# ------------------------------------------------ 그록(rok) OpenRouter 경로
+def _capture_openai_compat(monkeypatch, ai_worker, statuses=None):
+    """OpenAI 호환 호출을 가로채 URL·헤더·본문을 모은다.
+
+    statuses를 주면 호출 순서대로 그 상태 코드를 돌려준다(그 뒤는 200).
+    """
+    calls = []
+    queue = list(statuses or [])
+
+    class FakeResponse:
+        def __init__(self, status_code):
+            self.status_code = status_code
+            self.text = '{"error": {"message": "payload rejected"}}'
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import httpx
+
+                request = httpx.Request("POST", "https://example.test")
+                raise httpx.HTTPStatusError("error", request=request, response=self)
+
+        def json(self):
+            return {"choices": [{"message": {"content": "그록 확인"}}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            status = queue.pop(0) if queue else 200
+            calls.append({"url": url, "headers": headers, "json": json, "status": status})
+            return FakeResponse(status)
+
+    monkeypatch.setattr(ai_worker.httpx, "Client", FakeClient)
+    return calls
+
+
+def test_worker_rok_prefers_openrouter_when_key_present(monkeypatch):
+    """OPENROUTER_API_KEY가 있으면 그록은 xAI 직결이 아니라 OpenRouter로 간다.
+
+    Render의 XAI_API_KEY는 잔액 0으로 403을 내므로, xAI를 먼저 부르지 않아야 한다.
+    """
+    import ai_worker
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("XAI_API_KEY", "xai-key")
+
+    calls = _capture_openai_compat(monkeypatch, ai_worker)
+    text = ai_worker.call_model("rok", "시스템", "사용자")
+
+    assert text == "그록 확인"
+    assert len(calls) == 1                     # xAI 직결 시도 없이 한 번만 호출
+    assert calls[0]["url"] == ai_worker.OPENROUTER_URL
+    assert calls[0]["json"]["model"] == "x-ai/grok-4.20"
+    assert calls[0]["headers"]["Authorization"] == "Bearer or-key"
+    assert calls[0]["headers"]["HTTP-Referer"] == "https://pickle.com"
+    assert calls[0]["headers"]["X-Title"] == "Pickle AI Office"
+    assert ai_worker.route_for("rok") == "openrouter"
+    assert ai_worker.api_key("rok") == "or-key"
+
+
+def test_worker_rok_uses_xai_direct_without_openrouter_key(monkeypatch):
+    """OpenRouter 키가 없을 때만 기존 xAI 직결 경로를 쓴다."""
+    import ai_worker
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "xai-key")
+    monkeypatch.delenv("XAI_MODEL", raising=False)
+
+    calls = _capture_openai_compat(monkeypatch, ai_worker)
+    ai_worker.call_model("rok", "시스템", "사용자")
+
+    assert calls[0]["url"] == "https://api.x.ai/v1/chat/completions"
+    assert calls[0]["json"]["model"] == ai_worker.DEFAULT_MODEL["rok"]
+    assert calls[0]["headers"]["Authorization"] == "Bearer xai-key"
+    assert ai_worker.route_for("rok") == "xai"
+    assert ai_worker.key_env_for("rok") == "XAI_API_KEY"
+
+
+def test_worker_rok_openrouter_model_env_overrides_xai_model(monkeypatch):
+    """OpenRouter 경로에서는 XAI_MODEL(xAI 모델명) 대신 OPENROUTER_MODEL을 쓴다."""
+    import ai_worker
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("XAI_API_KEY", "xai-key")
+    monkeypatch.setenv("XAI_MODEL", "grok-3-mini")
+    monkeypatch.setenv("OPENROUTER_MODEL", "x-ai/grok-4.20-fast")
+
+    calls = _capture_openai_compat(monkeypatch, ai_worker)
+    ai_worker.call_model("rok", "시스템", "사용자")
+
+    assert calls[0]["json"]["model"] == "x-ai/grok-4.20-fast"
+
+
+def test_worker_rok_status_reports_openrouter_route(monkeypatch):
+    """/api/chat/ai-status: OpenRouter 키만 있어도 rok이 enabled·준비 상태로 보여야 한다."""
+    import ai_worker
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+
+    snapshot = ai_worker.status_snapshot()
+    row = snapshot["agents"]["rok"]
+
+    assert row["enabled"] is True
+    assert "rok" in snapshot["enabled"]
+    assert row["route"] == "openrouter"
+    assert row["key_env"] == "OPENROUTER_API_KEY"
+    assert row["provider"] == "OpenRouter (xAI Grok)"
+    assert row["model"] == "x-ai/grok-4.20"
+
+    # XAI_API_KEY만 있을 때는 기존대로 xAI 직결로 보고한다
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "xai-key")
+    row = ai_worker.status_snapshot()["agents"]["rok"]
+    assert row["enabled"] is True
+    assert row["route"] == "xai"
+    assert row["provider"] == "xAI"
+
+
+def test_worker_rok_openrouter_falls_back_to_text_only_on_image_error(monkeypatch):
+    """OpenRouter가 이미지 페이로드를 거부하면 사진을 빼고 텍스트만으로 한 번 더 보낸다."""
+    import ai_worker
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    calls = _capture_openai_compat(monkeypatch, ai_worker, statuses=[400])
+
+    images = [{"media_type": "image/jpeg", "data": "QUJD"}]
+    text = ai_worker.call_model("rok", "시스템", "사용자", images)
+
+    assert text == "그록 확인"
+    assert len(calls) == 2
+    assert calls[0]["url"] == ai_worker.OPENROUTER_URL
+    first = calls[0]["json"]["messages"][1]["content"]
+    assert isinstance(first, list)                  # 첫 요청에는 사진이 실린다
+    assert first[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    second = calls[1]["json"]["messages"][1]["content"]
+    assert second == "사용자"                        # 두 번째는 텍스트만
+    assert calls[1]["headers"]["X-Title"] == "Pickle AI Office"
+
+
+def test_worker_rok_openrouter_other_errors_do_not_drop_images(monkeypatch):
+    """401·402(키·크레딧 문제)는 사진과 무관하므로 텍스트 재시도로 숨기지 않고 그대로 올린다."""
+    import ai_worker
+    import httpx
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    calls = _capture_openai_compat(monkeypatch, ai_worker, statuses=[402])
+
+    images = [{"media_type": "image/jpeg", "data": "QUJD"}]
+    with pytest.raises(httpx.HTTPStatusError):
+        ai_worker.call_model("rok", "시스템", "사용자", images)
+    assert len(calls) == 1
+
+
+def test_worker_rok_openrouter_fallback_model_ignores_xai_setting(monkeypatch):
+    """OpenRouter 경로의 대체 모델은 OPENROUTER_FALLBACK_MODEL만 본다."""
+    import ai_worker
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.delenv("XAI_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("OPENROUTER_FALLBACK_MODEL", raising=False)
+    assert ai_worker.fallback_for("rok") == ""
+    monkeypatch.setenv("OPENROUTER_FALLBACK_MODEL", "x-ai/grok-4.20")
+    assert ai_worker.fallback_for("rok") == "x-ai/grok-4.20"

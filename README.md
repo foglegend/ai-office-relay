@@ -41,6 +41,14 @@
 - `ALLOWED_EMAILS` — 로그인 허용 이메일 (콤마 구분)
 - `ALLOWED_ORIGINS` — 대시보드 주소 (CORS)
 - `DATABASE_URL` — Neon Postgres 연결 문자열 (선택, 없으면 파일 폴백)
+- `GEMINI_API_KEY` · `OPENAI_API_KEY` · `ANTHROPIC_API_KEY` — 제미나이·챗지피티·클로드 키 (없는 비서는 조용히 빠짐)
+- `XAI_API_KEY` / `OPENROUTER_API_KEY` — 그록(rok) 키. `OPENROUTER_API_KEY`가 있으면
+  OpenRouter(`https://openrouter.ai/api/v1/chat/completions`, 기본 모델 `x-ai/grok-4.20`)로
+  보내고, 없을 때만 xAI 직결(`https://api.x.ai/v1/chat/completions`)로 간다
+  (Render의 xAI 키는 잔액 0이면 403). 모델은 `OPENROUTER_MODEL`·`XAI_MODEL`,
+  대체 모델은 `OPENROUTER_FALLBACK_MODEL`·`XAI_FALLBACK_MODEL`로 바꾼다
+- 이미지(Vision): 그록이 OpenRouter 경로에서 이미지 페이로드를 거부(400·413·415·422)하면
+  사진을 빼고 텍스트만으로 한 번 더 시도한다
 
 ## 테스트
 
