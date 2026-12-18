@@ -128,6 +128,23 @@ def _empty_state() -> dict:
             "guide_downloads": {"total": 0, "days": {}}}
 
 
+def conclusion_payload(c: Optional[dict]) -> dict:
+    """결론 카드를 응답용으로 정규화한다.
+
+    예전에 저장된 카드에는 objections·unknowns 칸이 없으므로 빈 배열로 채운다
+    (필드가 없는 카드도 화면·에이전트에서 같은 스키마로 읽힌다).
+    """
+    c = c or {}
+    return {
+        "decided": c.get("decided") or [],
+        "held": c.get("held") or [],
+        "objections": c.get("objections") or [],
+        "unknowns": c.get("unknowns") or [],
+        "owners": c.get("owners") or {},
+        "approval_needed": c.get("approval_needed", False),
+    }
+
+
 def _ensure_state(state: dict) -> dict:
     """기존 저장 데이터 마이그레이션. 원본은 보존하고 새 필드만 채운다."""
     state.setdefault("items", [])
@@ -163,6 +180,15 @@ def _ensure_state(state: dict) -> dict:
         # 목록에서 지우기(soft delete): 데이터는 보존하고 표시만 숨긴다
         agenda.setdefault("hidden", False)
         agenda.setdefault("hidden_at", None)
+    # 회의별 손들기 큐 메타(발언 적은 순 정렬의 동률 기준). 기존 저장 데이터에는 없다.
+    for meeting in state["meetings"].values():
+        meeting.setdefault("claim_queue", [])
+        meeting.setdefault("claim_order", {})
+        meeting.setdefault("claim_seq", 0)
+    # 예전 결론 카드에는 반대·미확인 칸이 없다. 빈 배열로 채워 스키마를 맞춘다.
+    for item in state["items"]:
+        if item.get("kind") == "conclusion" and isinstance(item.get("conclusion"), dict):
+            item["conclusion"] = conclusion_payload(item["conclusion"])
     return state
 
 
@@ -705,12 +731,16 @@ def item_text(item: dict) -> str:
     if item["source"] == "web":
         return item.get("message") or ""
     if item.get("kind") == "conclusion" and item.get("conclusion"):
-        c = item["conclusion"]
+        c = conclusion_payload(item["conclusion"])
         parts = []
-        if c.get("decided"):
+        if c["decided"]:
             parts.append("결정: " + "; ".join(c["decided"]))
-        if c.get("held"):
+        if c["held"]:
             parts.append("보류: " + "; ".join(c["held"]))
+        if c["objections"]:
+            parts.append("반대: " + "; ".join(c["objections"]))
+        if c["unknowns"]:
+            parts.append("미확인: " + "; ".join(c["unknowns"]))
         return " / ".join(parts)
     return item.get("reply") or item.get("message") or ""
 
@@ -876,22 +906,32 @@ def queue_free(meeting: dict, message: str, mentioned: list[str],
     return created
 
 
-def free_prompt(meeting: dict, context: str) -> str:
+def free_prompt(meeting: dict, context: str, first_round: bool | None = None) -> str:
     # 1라운드(참가자 전원이 아직 말하지 않은 구간)에는 앵커 편향을 막기 위해
     # 직전 발언 인용과 결론 후보 제시를 금지한다(대표님 승인 2026-12-18).
-    first_round = meeting.get("speech_count", 0) < max(1, len(meeting.get("participants") or []))
-    first_rule = (
-        "1차 발언 규칙: 다른 비서의 발언을 인용하거나 결론 후보를 내지 마세요. "
-        "안건에 대한 자기 관점과 근거 1건만 제시하세요. "
-        if first_round else ""
-    )
+    # first_round를 넘기지 않으면 참가자 전원 기준으로 판단한다(아래 주의).
+    if first_round is None:
+        first_round = meeting.get("speech_count", 0) < max(
+            1, len(meeting.get("participants") or []))
+    # 1라운드에는 '직전 의견에 보태고 결론 후보를 내라'는 기존 문장을 빼야
+    # 금지 문구와 서로 부딪히지 않는다.
+    if first_round:
+        first_rule = (
+            "1차 발언 규칙: 다른 비서의 발언을 인용하거나 결론 후보를 내지 마세요. "
+            "안건에 대한 자기 관점과 근거 1건만 제시하세요. "
+        )
+        speech_rule = ""
+    else:
+        first_rule = ""
+        speech_rule = "발언할 때는 직전 의견에 무엇을 보태는지와 결론 후보 한 줄을 함께 제시하세요. "
     return (
         f"[자유 토론 발언 {meeting.get('speech_count', 0)}/{meeting['meeting_turns']}] "
         f"주제: {meeting['topic']}\n{context}\n"
         f"규칙: {first_rule}할 말이 있으면 먼저 POST /api/chat/claim 으로 손을 드세요. "
         "발언권 큐 맨 앞이거나 지목(@비서)받았을 때 발언할 수 있습니다. "
+        "큐는 이번 회의 발언 횟수가 적은 비서부터 서고, 같으면 먼저 손든 순서입니다. "
         "할 말이 없으면 pass=true로 패스하세요. "
-        "발언할 때는 직전 의견에 무엇을 보태는지와 결론 후보 한 줄을 함께 제시하세요. "
+        f"{speech_rule}"
         "합의에 도달하면 consensus=true를 보내고, 회의 종료 후 결론 카드"
         "(POST /api/chat/conclusion)를 남기세요. "
         "카드에는 결정(decided)·보류(held)와 함께 반대 의견(objections)·"
@@ -906,6 +946,8 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
     if consensus:
         meeting["consensus"] = True
     meeting["claim_queue"] = []
+    meeting["claim_order"] = {}
+    meeting["claim_seq"] = 0
     # 남은 pending은 패스 처리로 정리
     for i in store.state["items"]:
         if i["meeting_id"] == meeting["meeting_id"] and i["status"] == "pending":
@@ -1047,7 +1089,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             elif meeting.get("mode") == "free":
                 queue_free(meeting, free_prompt(
                     meeting, f"대표님: {message}" + quote_context(reply_quote)
-                    + attachment_context(attached)),
+                    + attachment_context(attached),
+                    first_round=(meeting.get("speech_count", 0) == 0)),
                     mentioned)
             store.save()
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
@@ -1138,7 +1181,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                 meeting,
                 free_prompt(meeting, f"대표님 지시: {message}"
                             + agenda_line + quote_context(reply_quote)
-                            + attachment_context(attached)),
+                            + attachment_context(attached),
+                            first_round=True),
                 mentioned,
             )
             store.save()
@@ -1240,7 +1284,7 @@ def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "
 
 
 def meeting_speech_counts(meeting_id: str | None, participants: list[str]) -> dict[str, int]:
-    """회의 참가자별 실제 발언 횟수(출석 확인·패스 제외).
+    """회의 참가자별 실제 발언 횟수(출석 확인·패스·요약/결론 카드 제외).
 
     손들기 큐를 '발언 적은 순'으로 정렬하는 데 쓴다(대표님 승인 2026-12-18).
     손든 순서만으로는 늦게 손드는 비서가 영구히 침묵한다.
@@ -1249,11 +1293,28 @@ def meeting_speech_counts(meeting_id: str | None, participants: list[str]) -> di
     for i in store.state["items"]:
         if i.get("meeting_id") != meeting_id:
             continue
-        if i.get("kind") == "conclusion" or i.get("rollcall") or i.get("passed"):
+        # 요약 카드(kind=summary)도 reply를 갖지만 발언이 아니다.
+        if i.get("kind", "chat") != "chat":
+            continue
+        if i.get("rollcall") or i.get("passed") or i.get("status") != "done":
             continue
         if i.get("reply") and i.get("source") in counts:
             counts[i["source"]] += 1
     return counts
+
+
+def sort_claim_queue(meeting: dict) -> list[str]:
+    """손들기 큐를 '발언 적은 순 → 처음 손든 순'으로 정렬한다.
+
+    동률일 때 큐의 현재 위치가 아니라 처음 손든 순서(claim_order)를 쓴다.
+    패스 후 다시 손들어도 처음 순서가 유지된다.
+    """
+    queue = meeting.setdefault("claim_queue", [])
+    order = meeting.setdefault("claim_order", {})
+    counts = meeting_speech_counts(meeting.get("meeting_id"),
+                                   meeting.get("participants") or [])
+    queue.sort(key=lambda s: (counts.get(s, 0), order.get(s, 0)))
+    return queue
 
 
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
@@ -1278,16 +1339,19 @@ def chat_claim(body: ClaimIn):
             raise HTTPException(status_code=403, detail="참가 비서가 아닙니다")
         queue = meeting.setdefault("claim_queue", [])
         if body.source not in queue:
+            # 처음 손든 순서를 남긴다(동률일 때의 기준).
+            seq = meeting.get("claim_seq", 0) + 1
+            meeting["claim_seq"] = seq
+            meeting.setdefault("claim_order", {})[body.source] = seq
             queue.append(body.source)
-        # 발언 적은 순 정렬: 1차 키는 발언 횟수, 동률이면 손든 시각 순서.
-        applied = {s: n for n, s in enumerate(queue)}
-        counts = meeting_speech_counts(meeting.get("meeting_id"), meeting["participants"])
-        queue.sort(key=lambda s: (counts.get(s, 0), applied[s]))
+        # 발언 적은 순 정렬: 1차 키는 발언 횟수, 동률이면 처음 손든 순서.
+        sort_claim_queue(meeting)
         meeting["last_activity"] = time.time()
         store.save()
         return {"ok": True, "claim_queue": list(queue),
                 "position": queue.index(body.source) + 1,
-                "speech_counts": counts}
+                "speech_counts": meeting_speech_counts(
+                    meeting.get("meeting_id"), meeting["participants"])}
 
 
 def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
@@ -1368,8 +1432,12 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
         targets = [p for p in meeting["participants"] if p != source] \
             or meeting["participants"]
         saved = meeting["participants"]
+        # 1라운드 판정은 참가자 전원(saved) 기준. queue_free 동안 participants가
+        # 발언자를 뺀 targets로 바뀌어 있기 때문이다.
+        first_round = meeting["speech_count"] < len(saved)
         meeting["participants"] = targets
-        queue_free(meeting, free_prompt(meeting, context), new_mentioned)
+        queue_free(meeting, free_prompt(meeting, context, first_round=first_round),
+                   new_mentioned)
         meeting["participants"] = saved
     return {"ok": True, "passed": False, "duplicate": False,
             "speech_count": meeting["speech_count"],
@@ -1554,6 +1622,12 @@ def feed_payload(agent: bool = False) -> dict:
     shown_items = store.state["items"] if agent else [
         i for i in store.state["items"]
         if is_visible(i) or i.get("agenda_id")]
+    # 예전에 저장된 결론 카드(반대·미확인 칸 없음)도 새 스키마로 내려준다.
+    shown_items = [
+        {**i, "conclusion": conclusion_payload(i["conclusion"])}
+        if i.get("kind") == "conclusion" and i.get("conclusion") else i
+        for i in shown_items
+    ]
     meetings = store.state["meetings"]
     active = [
         {
@@ -1565,6 +1639,9 @@ def feed_payload(agent: bool = False) -> dict:
             "speech_count": m.get("speech_count", 0),
             "rollcall": bool(m.get("rollcall")),
             "claim_queue": m.get("claim_queue", []),
+            # 발언 적은 순 큐 정렬의 기준값(화면·에이전트 확인용)
+            "speech_counts": meeting_speech_counts(m["meeting_id"],
+                                                  m.get("participants") or []),
             "mentioned": m.get("mentioned", []),
             "waiting_for_claim": (
                 m.get("mode") == "free" and not m.get("claim_queue")
@@ -1591,7 +1668,7 @@ def feed_payload(agent: bool = False) -> dict:
             "meeting_id": last["meeting_id"],
             "source": last["source"],
             "created_at": last["created_at"],
-            **last["conclusion"],
+            **conclusion_payload(last["conclusion"]),
         }
     ended = [
         {
@@ -1720,7 +1797,7 @@ def chat_conclusion(body: ConclusionIn):
               if k.strip() and v.strip()}
     if not decided and not held and not objections and not unknowns:
         raise HTTPException(status_code=422,
-                            detail="결정된 것 또는 보류된 것이 필요합니다")
+                            detail="결정·보류·반대·미확인 중 최소 1개가 필요합니다")
     with store.lock:
         meeting = None
         if body.meeting_id:

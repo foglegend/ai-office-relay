@@ -292,6 +292,15 @@ NO_PASS_RETRY_NOTE = (
 # 회의 초반으로 보는 턴 수(순서제 turn_index·자유 토론 speech_count 기준).
 EARLY_TURN_LIMIT = 3
 
+# 1차 라운드(참가자가 아직 한 번씩 다 말하기 전)에 붙이는 줄.
+# 첫 발언자가 틀을 잡고 나머지가 그 틀에 끌려가는 앵커 편향을 줄이기 위해
+# 직전 발언 인용과 섭부른 결론 후보 제시를 막는다(서버 free_prompt와 같은 취지).
+FIRST_ROUND_LINE = (
+    "\n[1차 라운드] 이번은 첫 라운드다. 직전 비서의 발언을 인용하거나 그 결론 틀에 맞추지 말고, "
+    "각자 다른 각도(안·전제·확인 필요·리스크 중 하나)만 1~3문장으로 내라. "
+    "결론 후보는 아직 제시하지 않는다."
+)
+
 # 대표님이 정한 말투 정책(2026-12-17 2차): 클로드·챗지피티도 제미나이·그록과 같은 형태로,
 # 비서들끼리는 반말, 대표님께 직접 말하거나 보고할 때만 존댓말(해요체). 말투 줄만 바꿔 같은 머리를 쓴다.
 POLITE_AGENTS = ("claude", "gpt")
@@ -484,6 +493,25 @@ def _is_early_turn(item: dict, meeting: dict) -> bool:
         return False
 
 
+def _is_first_round(item: dict, meeting: dict) -> bool:
+    """자유 토론 1차 라운드(참가자가 한 번씩 다 말하기 전)인지.
+
+    item.turn_index는 발급 시점의 speech_count+1이라, 참가자 수 이하면 1차 라운드다.
+    """
+    if item.get("rollcall") or meeting.get("mode") == "round":
+        return False
+    participants = meeting.get("participants") or item.get("participants") or []
+    if len(participants) < 2:
+        return False
+    turn = item.get("turn_index")
+    if isinstance(turn, int) and turn > 0:
+        return turn <= len(participants)
+    try:
+        return int(meeting.get("speech_count") or 0) < len(participants)
+    except (TypeError, ValueError):
+        return False
+
+
 def pass_is_blocked(agent: str, item: dict, meeting: dict) -> bool:
     """이 턴에 PASS가 금지되는지. 클로드는 회의 발언 전부, 다른 비서는 지목·회의 초반.
 
@@ -534,6 +562,8 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
 
     mentioned = _is_mentioned(agent, item, meeting)
     polite = agent in POLITE_AGENTS
+    first_round = _is_first_round(item, meeting)
+    first_round_line = FIRST_ROUND_LINE if first_round else ""
     if rollcall:
         rollcall_prompt = (ROLLCALL_SYSTEM_PROMPT_POLITE if polite
                            else ROLLCALL_SYSTEM_PROMPT)
@@ -545,6 +575,9 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
         return system, user
     if mentioned:
         mention_line = " 대표님이 너를 지목했다. 먼저 답해라."
+    elif first_round:
+        # 1차 라운드에서는 직전 발언에 붙여 시작하지 않는다(앵커 편향 방지).
+        mention_line = ""
     elif meeting.get("last_speaker") and meeting["last_speaker"] != agent:
         last_name = relay.NAMES.get(meeting["last_speaker"], meeting["last_speaker"])
         mention_line = f" 직전 발언자는 {last_name}이다. 그 말에 보태거나 반박해라."
@@ -559,6 +592,7 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
             participation_line=CLAUDE_NO_PASS_LINE)
         if polite:
             user += POLITE_USER_LINE
+        user += first_round_line
         system = CLAUDE_SYSTEM_PROMPT.format(name=name)
         return system, user
 
@@ -574,6 +608,7 @@ def build_prompt(relay, item: dict, meeting: dict) -> tuple[str, str]:
     if polite:
         # 챗지피티: 시스템 지침에 더해 유저 프롬프트 끝에도 말투(비서끼리 반말·대표님께 존댓말)를 못 박는다.
         user += POLITE_USER_LINE
+    user += first_round_line
     system = (SYSTEM_PROMPT_POLITE if polite else SYSTEM_PROMPT).format(name=name)
     return system, user
 

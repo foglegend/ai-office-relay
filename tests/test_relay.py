@@ -777,11 +777,74 @@ def test_ended_meeting_conclusion_missing_flag(session_headers):
     assert ended[0]["conclusion_missing"] is False
 
 
-def test_free_prompt_includes_speech_rule(session_headers):
-    send(session_headers, message="규칙 확인")
-    item = pending("muse")[0]
-    assert "직전 의견에 무엇을 보태는지" in item["message"]
-    assert "결론 후보 한 줄" in item["message"]
+def test_free_prompt_includes_speech_rule(session_headers, monkeypatch):
+    """1차 라운드는 인용·섭부른 결론 금지, 2차 라운드부터 보태기·결론 후보 규칙."""
+    send(session_headers, message="규칙 확인", participants=["muse", "pickle"])
+    item = pending("muse")[0]["message"]
+    assert "1차 발언 규칙" in item
+    assert "결론 후보를 내지 마세요" in item
+    # 금지 문구와 보태기·결론 후보 요구가 같은 메시지에 부딪히지 않는다
+    assert "결론 후보 한 줄을 함께 제시하세요" not in item
+
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    reply(pending("muse")[0]["id"], text="첫 발언")
+    reply(pending("pickle")[0]["id"], text="둘째 발언")
+    later = pending("muse")[0]["message"]
+    assert "직전 의견에 무엇을 보태는지" in later
+    assert "결론 후보 한 줄" in later
+    assert "1차 발언 규칙" not in later
+
+
+def test_speech_counts_ignore_summary_cards(session_headers):
+    """요약 카드(kind=summary)는 발언으로 세지 않는다."""
+    result = send(session_headers, participants=["muse", "pickle"])
+    mid = result["meeting_id"]
+    main.store.state["items"].append(main.new_item(
+        message="", source="muse", kind="summary", status="done", acked=True,
+        reply="요약 카드 본문", meeting_id=mid))
+    counts = main.meeting_speech_counts(mid, ["muse", "pickle"])
+    assert counts == {"muse": 0, "pickle": 0}
+
+
+def test_legacy_conclusion_card_normalized_in_feed(session_headers):
+    """반대·미확인 칸이 없던 예전 카드도 빈 배열로 채워 내려간다."""
+    main.store.state["items"].append(main.new_item(
+        source="muse", kind="conclusion", status="done", acked=True,
+        conclusion={"decided": ["옛 결정"], "held": [], "owners": {},
+                    "approval_needed": False}))
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    latest = feed["latest_conclusion"]
+    assert latest["objections"] == [] and latest["unknowns"] == []
+    card = [i for i in feed["items"] if i.get("kind") == "conclusion"][0]
+    assert card["conclusion"]["objections"] == []
+    assert card["conclusion"]["unknowns"] == []
+
+
+def test_worker_first_round_prompt_bans_quoting():
+    """워커 프롬프트도 1차 라운드에는 직전 발언에 붙지 말라고 지시한다."""
+    import ai_worker
+
+    class FakeRelay:
+        NAMES = {"rok": "록비서", "muse": "뮤즈", "web": "대표님"}
+
+        def recent_context(self, agenda_id=None):
+            return [{"name": "뮤즈", "source": "muse", "text": "역 앞이 좋아"}]
+
+    meeting = {"mode": "free", "meeting_turns": 12, "speech_count": 1,
+               "participants": ["muse", "rok"], "mentioned": [],
+               "last_speaker": "muse"}
+    _, user = ai_worker.build_prompt(
+        FakeRelay(), {"source": "rok", "topic": "숙소", "turn_index": 2},
+        meeting)
+    assert "[1차 라운드]" in user
+    assert "직전 발언자는" not in user
+    # 2차 라운드에서는 기존처럼 직전 발언에 붙는다
+    meeting["speech_count"] = 4
+    _, user = ai_worker.build_prompt(
+        FakeRelay(), {"source": "rok", "topic": "숙소", "turn_index": 5},
+        meeting)
+    assert "직전 발언자는 뮤즈" in user
+    assert "[1차 라운드]" not in user
 
 
 # ---------------------------------------------------------------- 답글·안건·화면 비우기

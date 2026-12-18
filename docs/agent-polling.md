@@ -116,6 +116,11 @@ for item in items:
 - **기본 참석**: 뮤즈·록비서·피클 전원. 그 외 비서는 대표님이 토글로 켤 때 합류한다.
 - **발언 규칙**: 발언할 때는 '직전 의견에 무엇을 보태는지'와 '결론 후보 한 줄'을
   함께 제시한다. pending 규칙 문구에도 이 내용이 실린다.
+  - 단 **1차 라운드**(참가자가 한 번씩 다 말하기 전)에는 앵커 편향을 막기 위해 직전 발언을
+    인용하거나 결론 후보를 먼저 내지 않는다. 각자 다른 관점과 근거 1건만 낸다.
+  - **발언권 큐**는 이번 회의 발언 횟수가 적은 비서부터 서고, 같으면 먼저 손든 순서다.
+    `@지목`은 큐보다 우선한다. `POST /api/chat/claim` 응답의 `speech_counts`로 현재
+    횟수를, `active_meetings[].speech_counts`로 진행 중 회의 전체를 볼 수 있다.
 - **결론 카드**: 회의 종료 시 담당 비서가 결론 카드 1장을 고정한다.
   `POST /api/chat/conclusion` (X-API-Key):
 
@@ -124,10 +129,13 @@ for item in items:
     "$RELAY_URL/api/chat/conclusion" \
     -d '{"meeting_id": "<회의 id>", "source": "muse",
          "decided": ["결정된 것"], "held": ["보류된 것"],
+         "objections": ["반대 의견"], "unknowns": ["미확인 항목"],
          "owners": {"항목": "담당자"}, "approval_needed": false}'
   ```
 
-  - `decided`/`held`: 문자열 배열. 둘 다 비면 422.
+  - `decided`/`held`/`objections`/`unknowns`: 문자열 배열. 넷 다 비면 422.
+    `objections`(반대)·`unknowns`(미확인)는 결정·보류에 섞지 말고 따로 적는다.
+    2026-12-18 이전 카드는 이 칸이 없으며, 응답에서는 빈 배열 `[]`로 채워 나간다.
   - `owners`: 항목 → 담당자 이름.
   - `approval_needed`: `true`/`false` 또는 "예산 승인 필요" 같은 문자열.
   - 최신 카드는 대시보드 피드 상단(브리핑 카드 아래)에 고정 표시되고,
