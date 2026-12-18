@@ -994,7 +994,37 @@ def end_meeting(meeting: dict, consensus: bool = False,
         ensure_turn_cap_conclusion(meeting)
 
 
-APP_VERSION = "2026.12.19-turn-cap-conclusion"
+APP_VERSION = "2026.12.19-duplicate-hash-block"
+
+# 동일 본문 재게시 차단(대표님 승인 2026-12-19). 스크립트 오류로 같은 글이
+# 반복 전송되는 사고를 막는다. 범위는 같은 회의·같은 발언자·동일 본문 해시이며,
+# 짧은 출석 인사 같은 정당한 반복은 길이 기준 미만이라 막지 않는다.
+DUPLICATE_BODY_MIN_CHARS = 30
+
+
+def _body_hash(text: str) -> str:
+    normalized = " ".join((text or "").split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def check_duplicate_body(source: str, meeting_id: Optional[str],
+                         text: str) -> None:
+    normalized = " ".join((text or "").split())
+    if len(normalized) < DUPLICATE_BODY_MIN_CHARS:
+        return
+    digest = _body_hash(normalized)
+    for i in store.state["items"]:
+        if (i.get("source") == source
+                and i.get("meeting_id") == meeting_id
+                and i.get("status") == "done"
+                and i.get("kind") != "conclusion"
+                and i.get("reply")
+                and _body_hash(i["reply"]) == digest):
+            raise HTTPException(
+                status_code=409,
+                detail="동일한 본문이 이미 게시됐습니다. 중복 전송을 막았으니 "
+                       "새 근거를 더해 다시 발언하세요",
+            )
 
 
 @app.get("/healthz")
@@ -1540,6 +1570,9 @@ def chat_reply(body: ReplyIn):
             result = _rollcall_reply(body, item, meeting)
             store.save()
             return result
+        if not body.pass_:
+            check_duplicate_body(item["source"], item.get("meeting_id"),
+                                 body.reply)
         if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
             result = _free_reply(body, item, meeting)
             store.save()
@@ -1794,6 +1827,9 @@ def chat_agent_message(body: AgentMessageIn):
         ]
         meeting = max(active, key=lambda m: m.get("last_activity", 0),
                       default=None)
+        check_duplicate_body(body.source,
+                             meeting["meeting_id"] if meeting else None,
+                             body.message)
         mentioned = [a for a in find_mentions(body.message) if a != body.source]
         if meeting:
             mentioned = [a for a in mentioned if a in meeting["participants"]]

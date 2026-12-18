@@ -2787,3 +2787,40 @@ def test_worker_rok_openrouter_fallback_model_ignores_xai_setting(monkeypatch):
     assert ai_worker.fallback_for("rok") == ""
     monkeypatch.setenv("OPENROUTER_FALLBACK_MODEL", "x-ai/grok-4.20")
     assert ai_worker.fallback_for("rok") == "x-ai/grok-4.20"
+
+
+# ---------------------------------------------------------------- 동일 본문 해시 차단
+
+LONG_BODY = "피클 검수 의견입니다. 회의가 제 발언 전에 종료되어 검수표를 남기지 못했습니다."
+
+
+def test_agent_message_duplicate_long_body_blocked():
+    assert agent_message(source="pickle", message=LONG_BODY).status_code == 200
+    resp = agent_message(source="pickle", message=LONG_BODY)
+    assert resp.status_code == 409
+    # 공백만 다른 재전송도 같은 본문으로 본다
+    resp = agent_message(source="pickle", message=LONG_BODY.replace(" ", "  "))
+    assert resp.status_code == 409
+    # 다른 발언자의 같은 본문은 막지 않는다
+    assert agent_message(source="muse", message=LONG_BODY).status_code == 200
+
+
+def test_agent_message_short_repeat_allowed():
+    # 출석 인사 같은 짧은 반복은 정당한 반복이라 막지 않는다
+    assert agent_message(source="muse", message="출석했습니다, 안건 주시면 바로 시작할게요.").status_code == 200
+    assert agent_message(source="muse", message="출석했습니다, 안건 주시면 바로 시작할게요.").status_code == 200
+
+
+def test_reply_duplicate_long_body_blocked(session_headers):
+    send(session_headers, message="중복 차단 테스트", mode="free",
+         participants=["muse", "pickle"], turns=12)
+    muse_items = pending("muse")
+    assert muse_items
+    reply(muse_items[0]["id"], LONG_BODY)
+    # 같은 회의에서 같은 발언자가 동일 본문을 다시 게시하면 차단
+    muse_items = pending("muse")
+    if muse_items:
+        resp = client.post("/api/chat/reply",
+                           json={"id": muse_items[0]["id"], "reply": LONG_BODY},
+                           headers=API)
+        assert resp.status_code == 409
