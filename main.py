@@ -893,7 +893,9 @@ def free_prompt(meeting: dict, context: str) -> str:
         "할 말이 없으면 pass=true로 패스하세요. "
         "발언할 때는 직전 의견에 무엇을 보태는지와 결론 후보 한 줄을 함께 제시하세요. "
         "합의에 도달하면 consensus=true를 보내고, 회의 종료 후 결론 카드"
-        "(POST /api/chat/conclusion)를 남기세요."
+        "(POST /api/chat/conclusion)를 남기세요. "
+        "카드에는 결정(decided)·보류(held)와 함께 반대 의견(objections)·"
+        "미확인 사항(unknowns)을 따로 적으세요."
     )
 
 
@@ -1948,6 +1950,7 @@ def build_transcript(items: list[dict]) -> str:
             c = i["conclusion"]
             lines.append(f"결론 카드 ({_fmt_kst(i['created_at'])}): "
                          f"결정 {c.get('decided', [])} / 보류 {c.get('held', [])} / "
+                         f"반대 {c.get('objections', [])} / 미확인 {c.get('unknowns', [])} / "
                          f"담당 {c.get('owners', {})} / "
                          f"승인 필요 {c.get('approval_needed')}")
         elif i.get("passed"):
