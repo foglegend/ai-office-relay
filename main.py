@@ -930,6 +930,7 @@ def free_prompt(meeting: dict, context: str, first_round: bool | None = None) ->
         f"규칙: {first_rule}할 말이 있으면 먼저 POST /api/chat/claim 으로 손을 드세요. "
         "발언권 큐 맨 앞이거나 지목(@비서)받았을 때 발언할 수 있습니다. "
         "큐는 이번 회의 발언 횟수가 적은 비서부터 서고, 같으면 먼저 손든 순서입니다. "
+        "이번 회의에서 아직 한 번도 발언하지 않은 비서는 큐가 비어 있으면 대기를 기다리지 않고 바로 발언할 수 있습니다. "
         "할 말이 없으면 pass=true로 패스하세요. "
         f"{speech_rule}"
         "합의에 도달하면 consensus=true를 보내고, 회의 종료 후 결론 카드"
@@ -956,7 +957,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.18-objections-and-fair-queue"
+APP_VERSION = "2026.12.18-zero-speech-wait-exempt"
 
 
 @app.get("/healthz")
@@ -1400,7 +1401,12 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             )
     else:
         waited = time.time() - meeting.get("last_activity", 0)
-        if waited < claim_wait_seconds():
+        # 발언 0회 비서는 큐가 비어 있으면 60초 대기를 면제한다(대표님 승인 2026-12-18).
+        # 한 번이라도 말한 비서(1회 이상)는 기존대로 대기 시간이 지나야 발언한다.
+        speech_counts = meeting_speech_counts(
+            meeting.get("meeting_id"), meeting.get("participants") or [])
+        zero_speech_exempt = speech_counts.get(source, 0) == 0
+        if waited < claim_wait_seconds() and not zero_speech_exempt:
             raise HTTPException(
                 status_code=409,
                 detail="먼저 손들기(claim)를 하거나 대기 시간이 지난 뒤 발언하세요",

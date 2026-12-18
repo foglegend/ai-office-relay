@@ -305,11 +305,42 @@ def test_free_speech_when_queue_empty_after_wait(session_headers, monkeypatch):
 
 def test_speech_without_claim_blocked_during_wait(session_headers, monkeypatch):
     monkeypatch.setenv("CLAIM_WAIT_SECONDS", "60")
-    send(session_headers, participants=["muse", "pickle"])
+    send(session_headers, participants=["muse", "pickle"], meeting_turns=8)
+    # 두 비서 모두 발언 0회 → 60초 대기 면제로 먼저 한 번씩 발언한다.
+    reply(pending("muse")[0]["id"], text="뮤즈 첫 발언")
+    reply(pending("pickle")[0]["id"], text="피클 첫 발언")
+    # 이제 muse는 발언 1회 — 손들기 없이 60초 안에 다시 말하면 409
     resp = client.post("/api/chat/reply",
                        json={"id": pending("muse")[0]["id"], "reply": "끼어들기"},
                        headers=API)
     assert resp.status_code == 409
+
+
+def test_zero_speech_speaks_without_wait_when_queue_empty(session_headers, monkeypatch):
+    """대표님 승인(2026-12-18): 발언 0회 비서는 큐가 비어 있으면 60초 대기 면제."""
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "60")
+    send(session_headers, participants=["muse", "pickle"], meeting_turns=8)
+    # 회의 시작 직후에도 발언 0회 muse는 대기 없이 바로 발언 가능
+    out = reply(pending("muse")[0]["id"], text="뮤즈 첫 발언")
+    assert out["speech_count"] == 1
+    # 직전 활동 직후에도 발언 0회 pickle은 큐가 비어 있으므로 바로 발언 가능
+    out = reply(pending("pickle")[0]["id"], text="피클 첫 발언")
+    assert out["speech_count"] == 2
+
+
+def test_spoken_agent_still_waits_when_queue_empty(session_headers, monkeypatch):
+    """발언 1회 이상 비서는 큐가 비어 있어도 60초가 지나지 않으면 409 대기."""
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "60")
+    send(session_headers, participants=["muse", "pickle"], meeting_turns=8)
+    reply(pending("muse")[0]["id"], text="뮤즈 첫 발언")
+    reply(pending("pickle")[0]["id"], text="피클 첫 발언")
+    # 뮤즈는 발언 1회. 직전 발언자는 pickle이라 연속 발언 차단이 아닌 대기 규칙으로 막힌다.
+    assert len(pending("muse")) == 1
+    resp = client.post("/api/chat/reply",
+                       json={"id": pending("muse")[0]["id"], "reply": "바로 재발언"},
+                       headers=API)
+    assert resp.status_code == 409
+    assert "대기" in resp.json()["detail"]
 
 
 def test_consecutive_speech_blocked(session_headers, monkeypatch):
