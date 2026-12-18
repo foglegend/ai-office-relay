@@ -267,6 +267,25 @@ def test_claim_order_speech(session_headers):
     assert out["speech_count"] == 2
 
 
+def test_claim_queue_prefers_least_spoken(session_headers, monkeypatch):
+    """대표님 승인(2026-12-18): 발언이 적은 비서가 큐 맨 앞으로 간다."""
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    result = send(session_headers, participants=["muse", "pickle", "rok"])
+    mid = result["meeting_id"]
+    # 피클 2회 발언, 뮤즈 1회, 록미서 0회
+    reply(pending("pickle")[0]["id"], text="피클 첫 발언")
+    reply(pending("muse")[0]["id"], text="뮤즈 발언")
+    reply(pending("pickle")[0]["id"], text="피클 두 번째 발언")
+    out = claim(mid, "pickle")
+    assert out["speech_counts"]["pickle"] == 2
+    assert out["speech_counts"]["muse"] == 1
+    assert out["speech_counts"]["rok"] == 0
+    # 손든 순서는 피클이 먼저지만, 발언이 적은 록미서가 앞선다
+    out = claim(mid, "rok")
+    assert out["claim_queue"] == ["rok", "pickle"]
+    assert out["position"] == 1  # 발언이 적은 록미서가 먼저
+
+
 def test_mention_priority_over_claim(session_headers):
     result = send(session_headers, message="@록비서 이거 어떻게 봐?",
                   participants=["muse", "pickle", "rok"])
@@ -696,6 +715,41 @@ def test_conclusion_recorded_and_latest_in_feed(session_headers):
     # 피드 항목으로도 기록
     cards = [i for i in feed["items"] if i.get("kind") == "conclusion"]
     assert len(cards) == 1
+
+
+def test_conclusion_objections_and_unknowns(session_headers):
+    """대표님 승인(2026-12-18): 반대·미확인을 별도 칸에 저장해야 한다."""
+    data = send(session_headers, message="역할 배분 회의")
+    mid = data["meeting_id"]
+    resp = client.post("/api/chat/conclusion", headers=API, json={
+        "meeting_id": mid, "source": "muse",
+        "decided": ["역할 고정"],
+        "held": [],
+        "objections": ["종합 투표로 종료하는 안"],
+        "unknowns": ["이미지 생성 가능 여부"],
+    })
+    assert resp.status_code == 200, resp.text
+    latest = resp.json()["latest_conclusion"]
+    assert latest["objections"] == ["종합 투표로 종료하는 안"]
+    assert latest["unknowns"] == ["이미지 생성 가능 여부"]
+    feed = client.get("/api/chat/agent-feed", headers=API).json()
+    assert feed["latest_conclusion"]["objections"] == ["종합 투표로 종료하는 안"]
+    # 카드 하나만으로도 기록 가능(반대만 있어도 422 아님)
+    resp = client.post("/api/chat/conclusion", headers=API,
+                       json={"meeting_id": mid, "objections": ["반대만 있는 카드"]})
+    assert resp.status_code == 200, resp.text
+
+
+def test_conclusion_without_new_fields_stays_compatible(session_headers):
+    """기존 방식으로 만든 카드도 그대로 읽혀야 한다(하위 호환)."""
+    data = send(session_headers, message="하위 호환")
+    resp = client.post("/api/chat/conclusion", headers=API, json={
+        "meeting_id": data["meeting_id"], "decided": ["기존 카드"],
+    })
+    assert resp.status_code == 200, resp.text
+    latest = resp.json()["latest_conclusion"]
+    assert latest["objections"] == []
+    assert latest["unknowns"] == []
 
 
 def test_conclusion_approval_needed_string(session_headers):

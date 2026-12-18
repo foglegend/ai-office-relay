@@ -614,6 +614,10 @@ class ConclusionIn(BaseModel):
     source: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori"]] = None
     decided: list[str] = Field(default_factory=list, max_length=50)
     held: list[str] = Field(default_factory=list, max_length=50)
+    # 대표님 승인(2026-12-18): 반대 의견과 미확인 항목을 결론 카드에 별도로 남긴다.
+    # 보류(held)에 섞어 쓰면 집계가 안 되고 다음 회의로 이어지지 않기 때문.
+    objections: list[str] = Field(default_factory=list, max_length=50)
+    unknowns: list[str] = Field(default_factory=list, max_length=50)
     owners: dict[str, str] = Field(default_factory=dict)
     approval_needed: Union[bool, str] = False
 
@@ -873,10 +877,18 @@ def queue_free(meeting: dict, message: str, mentioned: list[str],
 
 
 def free_prompt(meeting: dict, context: str) -> str:
+    # 1라운드(참가자 전원이 아직 말하지 않은 구간)에는 앵커 편향을 막기 위해
+    # 직전 발언 인용과 결론 후보 제시를 금지한다(대표님 승인 2026-12-18).
+    first_round = meeting.get("speech_count", 0) < max(1, len(meeting.get("participants") or []))
+    first_rule = (
+        "1차 발언 규칙: 다른 비서의 발언을 인용하거나 결론 후보를 내지 마세요. "
+        "안건에 대한 자기 관점과 근거 1건만 제시하세요. "
+        if first_round else ""
+    )
     return (
         f"[자유 토론 발언 {meeting.get('speech_count', 0)}/{meeting['meeting_turns']}] "
         f"주제: {meeting['topic']}\n{context}\n"
-        "규칙: 할 말이 있으면 먼저 POST /api/chat/claim 으로 손을 드세요. "
+        f"규칙: {first_rule}할 말이 있으면 먼저 POST /api/chat/claim 으로 손을 드세요. "
         "발언권 큐 맨 앞이거나 지목(@비서)받았을 때 발언할 수 있습니다. "
         "할 말이 없으면 pass=true로 패스하세요. "
         "발언할 때는 직전 의견에 무엇을 보태는지와 결론 후보 한 줄을 함께 제시하세요. "
@@ -900,7 +912,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.17-polite-to-ceo"
+APP_VERSION = "2026.12.18-objections-and-fair-queue"
 
 
 @app.get("/healthz")
@@ -1191,6 +1203,10 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None) -> list[dict]:
                 parts.append("결정: " + "; ".join(c["decided"]))
             if c.get("held"):
                 parts.append("보류: " + "; ".join(c["held"]))
+            if c.get("objections"):
+                parts.append("반대: " + "; ".join(c["objections"]))
+            if c.get("unknowns"):
+                parts.append("미확인: " + "; ".join(c["unknowns"]))
             messages.append({
                 "id": i["id"], "reply_to": i.get("reply_to"),
                 "source": i["source"], "name": "결론 카드",
@@ -1221,9 +1237,26 @@ def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "
         agenda_id=items[0].get("agenda_id") if items else None)}
 
 
+def meeting_speech_counts(meeting_id: str | None, participants: list[str]) -> dict[str, int]:
+    """회의 참가자별 실제 발언 횟수(출석 확인·패스 제외).
+
+    손들기 큐를 '발언 적은 순'으로 정렬하는 데 쓴다(대표님 승인 2026-12-18).
+    손든 순서만으로는 늦게 손드는 비서가 영구히 침묵한다.
+    """
+    counts = {p: 0 for p in participants or []}
+    for i in store.state["items"]:
+        if i.get("meeting_id") != meeting_id:
+            continue
+        if i.get("kind") == "conclusion" or i.get("rollcall") or i.get("passed"):
+            continue
+        if i.get("reply") and i.get("source") in counts:
+            counts[i["source"]] += 1
+    return counts
+
+
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
 def chat_claim(body: ClaimIn):
-    """발언권 신청(손들기). 먼저 신청한 순서대로 큐 형성."""
+    """발언권 신청(손들기). 발언이 적은 비서가 앞선다(같으면 먼저 손든 순)."""
     with store.lock:
         meeting = None
         if body.meeting_id:
@@ -1244,10 +1277,15 @@ def chat_claim(body: ClaimIn):
         queue = meeting.setdefault("claim_queue", [])
         if body.source not in queue:
             queue.append(body.source)
+        # 발언 적은 순 정렬: 1차 키는 발언 횟수, 동률이면 손든 시각 순서.
+        applied = {s: n for n, s in enumerate(queue)}
+        counts = meeting_speech_counts(meeting.get("meeting_id"), meeting["participants"])
+        queue.sort(key=lambda s: (counts.get(s, 0), applied[s]))
         meeting["last_activity"] = time.time()
         store.save()
         return {"ok": True, "claim_queue": list(queue),
-                "position": queue.index(body.source) + 1}
+                "position": queue.index(body.source) + 1,
+                "speech_counts": counts}
 
 
 def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
@@ -1674,9 +1712,11 @@ def chat_conclusion(body: ConclusionIn):
     """회의 결론 카드 기록. 피드 상단에 최신 카드 1장이 고정 표시된다."""
     decided = [d.strip() for d in body.decided if d.strip()]
     held = [h.strip() for h in body.held if h.strip()]
+    objections = [o.strip() for o in body.objections if o.strip()]
+    unknowns = [u.strip() for u in body.unknowns if u.strip()]
     owners = {k.strip(): v.strip() for k, v in body.owners.items()
               if k.strip() and v.strip()}
-    if not decided and not held:
+    if not decided and not held and not objections and not unknowns:
         raise HTTPException(status_code=422,
                             detail="결정된 것 또는 보류된 것이 필요합니다")
     with store.lock:
@@ -1688,6 +1728,8 @@ def chat_conclusion(body: ConclusionIn):
         conclusion = {
             "decided": decided,
             "held": held,
+            "objections": objections,
+            "unknowns": unknowns,
             "owners": owners,
             "approval_needed": body.approval_needed,
         }
