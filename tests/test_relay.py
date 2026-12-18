@@ -206,8 +206,10 @@ def test_feed_and_ack(session_headers):
     reply(pending("muse")[0]["id"], text="답변")
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     sources = [i["source"] for i in feed["items"]]
-    assert sources == ["web", "muse"]
+    # 1턴 상한 도달로 자동 결론 카드가 함께 남는다.
+    assert sources == ["web", "muse", "muse"]
     assert feed["items"][1]["reply"] == "답변"
+    assert feed["items"][2]["kind"] == "conclusion"
 
     ids = [i["id"] for i in feed["items"]]
     resp = client.post("/api/chat/ack", json={"ids": ids}, headers=session_headers)
@@ -586,11 +588,15 @@ def test_pending_includes_recent_context(session_headers):
     resp = client.get("/api/chat/pending?source=pickle", headers=API)
     assert resp.status_code == 200
     context = resp.json()["context"]
-    assert [(c["source"], c["text"]) for c in context] == [
+    # 첫 회의는 1턴 상한으로 끝나 자동 결론 카드가 맥락에 함께 남는다.
+    assert [(c["source"], c["text"]) for c in context[:2]] == [
         ("web", "첫 안건입니다"),
         ("muse", "뮤즈 의견입니다"),
-        ("web", "두 번째 안건입니다"),
     ]
+    assert context[2]["name"] == "결론 카드"
+    assert "턴 상한" in context[2]["text"]
+    assert (context[3]["source"], context[3]["text"]) == (
+        "web", "두 번째 안건입니다")
     assert context[0]["name"] == "대표님"
     assert context[1]["name"] == "뮤즈"
     assert all(c["at"] for c in context)
@@ -806,6 +812,63 @@ def test_ended_meeting_conclusion_missing_flag(session_headers):
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     ended = [m for m in feed["ended_meetings"] if m["meeting_id"] == mid]
     assert ended[0]["conclusion_missing"] is False
+
+
+def test_turn_cap_free_meeting_leaves_conclusion_card(session_headers):
+    """자유 토론이 턴 상한으로 강제 종료되면 결론 카드가 자동으로 남아야 한다."""
+    data = send(session_headers, participants=["muse", "pickle"], meeting_turns=2)
+    mid = data["meeting_id"]
+    reply(pending("muse")[0]["id"], text="첫 발언")
+    out = reply(pending("pickle")[0]["id"], text="둘째 발언")
+    assert out["meeting_ended"] is True
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    ended = [m for m in feed["ended_meetings"] if m["meeting_id"] == mid]
+    assert ended and ended[0]["conclusion_missing"] is False
+    assert ended[0]["consensus"] is False
+    latest = feed["latest_conclusion"]
+    assert latest["meeting_id"] == mid
+    assert latest["decided"] == []
+    assert any("턴 상한" in h for h in latest["held"])
+    assert any("합의 아님" in o for o in latest["objections"])
+    assert latest["unknowns"]
+
+
+def test_turn_cap_round_meeting_leaves_conclusion_card(session_headers):
+    """순서제 회의도 턴 상한 종료 시 결론 카드가 자동으로 남아야 한다."""
+    data = send(session_headers, participants=["muse", "pickle"],
+                meeting_turns=2, mode="round")
+    mid = data["meeting_id"]
+    reply(pending("muse")[0]["id"])
+    out = reply(pending("pickle")[0]["id"])
+    assert out["meeting_ended"] is True
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    latest = feed["latest_conclusion"]
+    assert latest["meeting_id"] == mid
+    assert any("턴 상한" in h for h in latest["held"])
+
+
+def test_turn_cap_agent_message_leaves_conclusion_card(session_headers):
+    """주도 발언(agent-message)으로 상한에 닿아도 결론 카드가 남아야 한다."""
+    data = send(session_headers, participants=["muse", "pickle"], meeting_turns=1)
+    mid = data["meeting_id"]
+    resp = agent_message(source="muse", message="주도 발언입니다")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["meeting_ended"] is True
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert feed["latest_conclusion"]["meeting_id"] == mid
+
+
+def test_consensus_end_does_not_create_turn_cap_card(session_headers):
+    """합의 종료 경로는 자동 카드 없이 기존대로 카드 작성을 기다린다."""
+    data = send(session_headers, participants=["muse", "pickle"], meeting_turns=8)
+    mid = data["meeting_id"]
+    out = reply(pending("muse")[0]["id"], text="합의합니다", consensus=True)
+    assert out["meeting_ended"] is True
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    ended = [m for m in feed["ended_meetings"] if m["meeting_id"] == mid]
+    assert ended[0]["consensus"] is True
+    assert ended[0]["conclusion_missing"] is True
+    assert feed["latest_conclusion"] is None
 
 
 def test_free_prompt_includes_speech_rule(session_headers, monkeypatch):

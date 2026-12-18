@@ -940,7 +940,42 @@ def free_prompt(meeting: dict, context: str, first_round: bool | None = None) ->
     )
 
 
-def end_meeting(meeting: dict, consensus: bool = False) -> None:
+def ensure_turn_cap_conclusion(meeting: dict) -> Optional[dict]:
+    """턴 상한으로 강제 종료될 때 결론 카드를 자동으로 남긴다.
+
+    상한에 닿으면 비서가 결론 카드를 쓸 차례가 오지 않아 회의가 카드 없이
+    닫혔다(대표님 지적 2026-12-19). 이미 카드가 있으면 새로 만들지 않는다.
+    카드는 합의가 아님을 명시하고, 최종 결론·반대·미확인은 별도 확인이
+    필요하다는 점을 기존 스키마(decided/held/objections/unknowns)에 담는다.
+    """
+    if meeting.get("conclusion_id"):
+        return None
+    turns = meeting.get("meeting_turns")
+    conclusion = {
+        "decided": [],
+        "held": [f"턴 상한({turns}턴) 도달로 회의가 강제 종료됨 — 최종 결론 미확정"],
+        "objections": ["합의 아님: 합의에 도달하지 못한 채 턴 상한으로 종료됨"],
+        "unknowns": ["최종 결론·반대 의견·미확인 사항은 별도 확인 필요"],
+        "owners": {},
+        "approval_needed": False,
+    }
+    item = new_item(
+        message="", source=meeting.get("last_speaker") or "muse",
+        kind="conclusion", status="done", acked=True, conclusion=conclusion,
+        meeting_id=meeting["meeting_id"], topic=meeting.get("topic"),
+        meeting_turns=turns, participants=meeting.get("participants") or [],
+        agenda_id=meeting.get("agenda_id"),
+    )
+    store.state["items"].append(item)
+    meeting["conclusion_id"] = item["id"]
+    # 연장으로 회의가 되살아나면 자동 카드 표시를 풀어 다음 상한 종료 때
+    # 새 카드가 남게 한다(수동 카드와 구분).
+    meeting["auto_conclusion_id"] = item["id"]
+    return item
+
+
+def end_meeting(meeting: dict, consensus: bool = False,
+                reason: Optional[str] = None) -> None:
     meeting["ended"] = True
     set_agenda_status(find_agenda(meeting.get("agenda_id")), "done",
                       meeting["meeting_id"])
@@ -955,9 +990,11 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["status"] = "done"
             i["passed"] = True
             i["replied_at"] = now_iso()
+    if reason == "turn_cap" and not consensus:
+        ensure_turn_cap_conclusion(meeting)
 
 
-APP_VERSION = "2026.12.18-zero-speech-wait-exempt"
+APP_VERSION = "2026.12.19-turn-cap-conclusion"
 
 
 @app.get("/healthz")
@@ -1430,7 +1467,7 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
     if body.consensus:
         end_meeting(meeting, consensus=True)
     elif meeting["speech_count"] >= meeting["meeting_turns"]:
-        end_meeting(meeting)
+        end_meeting(meeting, reason="turn_cap")
     else:
         # 후속 발언 기회: 발언자 제외 전원에게 전달
         context = (f"직전 발언({source}): {body.reply}"
@@ -1522,9 +1559,7 @@ def chat_reply(body: ReplyIn):
                 set_agenda_status(find_agenda(meeting.get("agenda_id")), "done",
                                   meeting["meeting_id"])
             elif turn_index >= meeting["meeting_turns"]:
-                meeting["ended"] = True
-                set_agenda_status(find_agenda(meeting.get("agenda_id")), "done",
-                                  meeting["meeting_id"])
+                end_meeting(meeting, reason="turn_cap")
             else:
                 has_pending = any(
                     i["meeting_id"] == meeting["meeting_id"] and i["status"] == "pending"
@@ -1570,6 +1605,10 @@ def chat_extend(body: ExtendIn, email: str = Depends(require_session)):
         revived = None
         if meeting["ended"] and not meeting["consensus"]:
             meeting["ended"] = False
+            if meeting.get("conclusion_id") and \
+                    meeting.get("conclusion_id") == meeting.get("auto_conclusion_id"):
+                meeting["conclusion_id"] = None
+                meeting["auto_conclusion_id"] = None
             set_agenda_status(find_agenda(meeting.get("agenda_id")), "active",
                               meeting["meeting_id"])
             meeting["passes"] = []
@@ -1783,7 +1822,7 @@ def chat_agent_message(body: AgentMessageIn):
             meeting["last_activity"] = time.time()
             if (meeting.get("mode") == "free"
                     and speech_count >= meeting["meeting_turns"]):
-                end_meeting(meeting)
+                end_meeting(meeting, reason="turn_cap")
                 meeting_ended = True
         store.save()
     return {"ok": True, "id": item["id"], "reply_to": reply_to,
