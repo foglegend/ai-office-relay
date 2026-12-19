@@ -824,9 +824,9 @@ def set_agenda_status(agenda: Optional[dict], status: str,
 
 def claim_wait_seconds() -> float:
     try:
-        return float(env("CLAIM_WAIT_SECONDS", "60"))
+        return float(env("CLAIM_WAIT_SECONDS", "45"))
     except ValueError:
-        return 60.0
+        return 45.0
 
 
 def queue_turn(meeting: dict, turn_index: int, message: str) -> dict:
@@ -1006,7 +1006,7 @@ def end_meeting(meeting: dict, consensus: bool = False,
         ensure_turn_cap_conclusion(meeting)
 
 
-APP_VERSION = "2026.12.19-reset-all"
+APP_VERSION = "2026.12.19-claim-wait-45"
 
 # 동일 본문 재게시 차단(대표님 승인 2026-12-19). 스크립트 오류로 같은 글이
 # 반복 전송되는 사고를 막는다. 범위는 같은 회의·같은 발언자·동일 본문 해시이며,
@@ -1501,7 +1501,7 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             )
     else:
         waited = time.time() - meeting.get("last_activity", 0)
-        # 발언 0회 비서는 큐가 비어 있으면 60초 대기를 면제한다(대표님 승인 2026-12-18).
+        # 발언 0회 비서는 큐가 비어 있으면 대기 시간을 면제한다(대표님 승인 2026-12-18).
         # 한 번이라도 말한 비서(1회 이상)는 기존대로 대기 시간이 지나야 발언한다.
         speech_counts = meeting_speech_counts(
             meeting.get("meeting_id"), meeting.get("participants") or [])
