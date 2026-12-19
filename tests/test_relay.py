@@ -116,6 +116,18 @@ def test_signal_empty():
     assert resp.json() == {"has_pending": False, "count": 0}
 
 
+def test_muse_wake_public_boolean_only(session_headers):
+    # 키 없이 호출 가능하고, 내용 없이 true/false 하나만 반환한다
+    resp = client.get("/api/chat/muse-wake")
+    assert resp.status_code == 200
+    assert resp.json() == {"wake": False}
+
+    send(session_headers, participants=["muse", "pickle"],
+         meeting_turns=4, mode="round")
+    resp = client.get("/api/chat/muse-wake")
+    assert resp.json() == {"wake": True}
+
+
 # ---------------------------------------------------------------- 회의 순환
 
 def test_meeting_rotation_muse_pickle_rok(session_headers):
