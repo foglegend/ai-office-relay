@@ -117,15 +117,20 @@ def test_signal_empty():
 
 
 def test_muse_wake_public_boolean_only(session_headers):
-    # 키 없이 호출 가능하고, 내용 없이 true/false 하나만 반환한다
+    # 키 없이 호출 가능하고, 내용 없이 boolean 두 개만 반환한다
     resp = client.get("/api/chat/muse-wake")
     assert resp.status_code == 200
-    assert resp.json() == {"wake": False}
+    assert resp.json() == {"wake": False, "active": False}
 
     send(session_headers, participants=["muse", "pickle"],
          meeting_turns=4, mode="round")
     resp = client.get("/api/chat/muse-wake")
-    assert resp.json() == {"wake": True}
+    assert resp.json() == {"wake": True, "active": True}
+
+    # 뮤즈가 발언해 차례가 넘어가도 회의가 진행 중이면 active는 True
+    reply(pending("muse")[0]["id"])
+    resp = client.get("/api/chat/muse-wake")
+    assert resp.json() == {"wake": False, "active": True}
 
 
 # ---------------------------------------------------------------- 회의 순환

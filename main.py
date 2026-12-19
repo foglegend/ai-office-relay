@@ -994,7 +994,7 @@ def end_meeting(meeting: dict, consensus: bool = False,
         ensure_turn_cap_conclusion(meeting)
 
 
-APP_VERSION = "2026.12.19-muse-wake"
+APP_VERSION = "2026.12.19-muse-wake-active"
 
 # 동일 본문 재게시 차단(대표님 승인 2026-12-19). 스크립트 오류로 같은 글이
 # 반복 전송되는 사고를 막는다. 범위는 같은 회의·같은 발언자·동일 본문 해시이며,
@@ -1295,7 +1295,8 @@ def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "b
 def chat_muse_wake():
     """토큰 없는 소집 감지용 공개 주소.
 
-    muse에게 출석·안건 pending이 있는지만 true/false로 알려준다.
+    muse에게 출석·안건 pending이 있는지(wake)와, muse가 참가한
+    회의가 진행 중인지(active)만 true/false로 알려준다.
     회의 내용, 안건, 참여자, 개수, 회의 id는 내보내지 않는다.
     감지 스크립트에는 자격증명이 없어 키 인증을 걸지 않되,
     rate limit으로 남용을 막는다.
@@ -1304,7 +1305,11 @@ def chat_muse_wake():
         i["source"] == "muse" and i["status"] == "pending"
         for i in store.state["items"]
     )
-    return {"wake": wake}
+    active = any(
+        not m.get("ended") and "muse" in (m.get("participants") or [])
+        for m in store.state["meetings"].values()
+    )
+    return {"wake": wake, "active": active}
 
 
 CONTEXT_LIMIT = 20
