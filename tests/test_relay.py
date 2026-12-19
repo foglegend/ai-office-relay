@@ -2841,3 +2841,22 @@ def test_reply_duplicate_long_body_blocked(session_headers):
                            json={"id": muse_items[0]["id"], "reply": LONG_BODY},
                            headers=API)
         assert resp.status_code == 409
+
+
+def test_reset_all_deletes_originals_and_resets_seq(session_headers):
+    # 키 없이는 호출 불가
+    assert client.post("/api/chat/reset-all").status_code == 401
+    send(session_headers, participants=["muse", "pickle"],
+         meeting_turns=4, mode="round")
+    assert client.get("/api/chat/agent-feed", headers=API).json()["total_items"] > 0
+    resp = client.post("/api/chat/reset-all", headers=API)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True and body["total_items"] == 0
+    assert body["deleted_items"] > 0 and body["deleted_meetings"] == 1
+    feed = client.get("/api/chat/agent-feed", headers=API).json()
+    assert feed["total_items"] == 0 and feed["items"] == []
+    assert feed["active_meetings"] == [] and feed["ended_meetings"] == []
+    assert feed["agendas"] == []
+    assert client.get("/api/chat/muse-wake").json() == {"wake": False, "active": False}
+    assert main.store.state["next_seq"] == 1

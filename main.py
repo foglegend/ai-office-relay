@@ -368,6 +368,13 @@ class FileAttachments:
             self._save()
             return True
 
+    def clear_all(self) -> int:
+        with self.lock:
+            count = len(self.rows)
+            self.rows = {}
+            self._save()
+            return count
+
 
 class PostgresAttachments:
     """Neon Postgres attachments 테이블. 원본 바이너리(bytea) 영구 저장."""
@@ -442,6 +449,11 @@ class PostgresAttachments:
             cur = conn.execute(
                 "DELETE FROM attachments WHERE id = %s", (attachment_id,))
             return cur.rowcount > 0
+
+    def clear_all(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM attachments")
+            return cur.rowcount
 
 
 def make_attachments():
@@ -994,7 +1006,7 @@ def end_meeting(meeting: dict, consensus: bool = False,
         ensure_turn_cap_conclusion(meeting)
 
 
-APP_VERSION = "2026.12.19-muse-wake-active"
+APP_VERSION = "2026.12.19-reset-all"
 
 # 동일 본문 재게시 차단(대표님 승인 2026-12-19). 스크립트 오류로 같은 글이
 # 반복 전송되는 사고를 막는다. 범위는 같은 회의·같은 발언자·동일 본문 해시이며,
@@ -2102,6 +2114,32 @@ def chat_clear(email: str = Depends(require_session)):
             "cleared_items": hidden,
             "cleared_at": store.state["cleared_at"],
             "total_items": len(store.state["items"])}
+
+
+@app.post("/api/chat/reset-all",
+          dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def chat_reset_all():
+    """전체 초기화: 회의·메시지·결론 카드·안건·첨부 원본까지 삭제한다.
+
+    화면 비우기(clear)와 달리 원본을 남기지 않는다. 순번(next_seq)도
+    1로 되돌려 다음 회의가 처음부터 시작한다. 대표님 승인 후에만 호출한다.
+    """
+    with store.lock:
+        _ensure_state(store.state)
+        deleted_items = len(store.state["items"])
+        deleted_meetings = len(store.state["meetings"])
+        deleted_agendas = len(store.state["agendas"])
+        downloads = store.state.get("guide_downloads")
+        store.state = _empty_state()
+        if isinstance(downloads, dict):
+            store.state["guide_downloads"] = downloads
+        store.save()
+    deleted_attachments = attachments_store.clear_all()
+    return {"ok": True, "deleted_items": deleted_items,
+            "deleted_meetings": deleted_meetings,
+            "deleted_agendas": deleted_agendas,
+            "deleted_attachments": deleted_attachments,
+            "total_items": 0, "next_seq": 1}
 
 
 def _fmt_kst(iso: Optional[str]) -> str:
